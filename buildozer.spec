@@ -1,0 +1,37 @@
+[app]
+title = NXDeck
+package.name = nxdeck
+package.domain = org.nxdeck
+version = 0.1.0
+
+source.dir = .
+source.include_exts = py,png,jpg,jpeg,wav,json,kv,ttf
+source.exclude_dirs = .venv,venv_kivy,.git,.github,bin,.buildozer,__pycache__
+source.exclude_patterns = *.pyc,*.zip
+
+# pyjnius y android: main.py los usa (apps instaladas, bateria, pantalla completa)
+requirements = python3,kivy==2.3.0,pyjnius,android
+
+orientation = landscape
+fullscreen = 1
+icon.filename = %(source.dir)s/assets/app_icon.png
+presplash.color = #EBEBEB
+
+# QUERY_ALL_PACKAGES: sin esto Android 11+ no deja listar las apps instaladas
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,QUERY_ALL_PACKAGES
+
+android.api = 33
+android.minapi = 24
+android.ndk = 25b
+android.archs = arm64-v8a
+android.accept_sdk_license = True
+
+# Lo hace elegible como launcher (boton Home)
+android.manifest.intent_filters = intent_filters.xml
+android.manifest.launch_mode = singleTask
+
+p4a.branch = v2024.01.21
+
+[buildozer]
+log_level = 2
+warn_on_root = 1

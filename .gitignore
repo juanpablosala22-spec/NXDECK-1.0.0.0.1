@@ -1,0 +1,8 @@
+.venv/
+venv_kivy/
+__pycache__/
+*.pyc
+.buildozer/
+bin/
+.vscode/
+*.zip
