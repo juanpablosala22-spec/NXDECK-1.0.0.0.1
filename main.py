@@ -422,29 +422,93 @@ def resolve_package_entry(pkg):
         return None, f"Error: {e}"
 
 
+_OVERLAY_PENDING = {"v": False}
+OVERLAY_SERVICE_CLASS = "org.nxdeck.nxdeck.ServiceOverlay"
+
+
+def _overlay_start_service():
+    from jnius import autoclass
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    ServiceOverlay = autoclass(OVERLAY_SERVICE_CLASS)
+    ServiceOverlay.start(PythonActivity.mActivity, "")
+
+
 def request_and_start_overlay():
+    """Pide el permiso de superposicion si falta; si ya esta, arranca el servicio."""
     if IS_PC:
         print("El menú flotante overlay solo funciona en Android.")
         return
     try:
         from jnius import autoclass
-        PythonActivity = autoclass('org.kivy.android.PythonActivity')
-        Settings = autoclass('android.provider.Settings')
-        Uri = autoclass('android.net.Uri')
-        Intent = autoclass('android.content.Intent')
-        
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Settings = autoclass("android.provider.Settings")
+        Uri = autoclass("android.net.Uri")
+        Intent = autoclass("android.content.Intent")
         context = PythonActivity.mActivity
-        
+
+        # Android 13+: sin este permiso la notificacion del servicio no se muestra
+        try:
+            from android.permissions import request_permissions
+            request_permissions(["android.permission.POST_NOTIFICATIONS"])
+        except Exception:
+            pass
+
         if not Settings.canDrawOverlays(context):
+            _OVERLAY_PENDING["v"] = True  # al volver de Ajustes se arranca solo (on_resume)
             intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             Uri.parse("package:" + context.getPackageName()))
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
         else:
-            ServiceOverlay = autoclass('org.nxdeck.nxdeck.ServiceOverlay')
-            ServiceOverlay.start(context, "")
+            _OVERLAY_PENDING["v"] = False
+            _overlay_start_service()
     except Exception as e:
         print(f"Error al iniciar el overlay: {e}")
+
+
+def resume_overlay_if_pending():
+    if IS_PC or not _OVERLAY_PENDING["v"]:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Settings = autoclass("android.provider.Settings")
+        if Settings.canDrawOverlays(PythonActivity.mActivity):
+            _OVERLAY_PENDING["v"] = False
+            _overlay_start_service()
+    except Exception as e:
+        print(f"Error al reanudar el overlay: {e}")
+
+
+def stop_overlay():
+    if IS_PC:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        ServiceOverlay = autoclass(OVERLAY_SERVICE_CLASS)
+        ServiceOverlay.stop(PythonActivity.mActivity)
+    except Exception as e:
+        print(f"Error al detener el overlay: {e}")
+
+
+def request_write_settings():
+    """Permiso para que el menu flotante pueda cambiar el brillo."""
+    if IS_PC:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Settings = autoclass("android.provider.Settings")
+        Uri = autoclass("android.net.Uri")
+        Intent = autoclass("android.content.Intent")
+        context = PythonActivity.mActivity
+        intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                        Uri.parse("package:" + context.getPackageName()))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    except Exception as e:
+        print(f"Error al pedir permiso de brillo: {e}")
 
 
 def _ssl_context():
@@ -2115,9 +2179,11 @@ class SettingsScreen(Screen):
         elif cat == "overlay":
             header("Menú Flotante sobre Juegos (Overlay)")
             row_button("Activar Menú Flotante y Permisos", lambda: request_and_start_overlay(), accent=True)
+            row_button("Detener Menú Flotante", lambda: stop_overlay())
+            row_button("Permiso para controlar el brillo", lambda: request_write_settings())
             
             info_lbl = Label(
-                text="El menú flotante te permite ver la hora, batería, temperatura y controlar el brillo o volumen sin salir de tus juegos o emuladores favoritos.",
+                text="El menú flotante muestra hora, batería, temperatura, red y mando conectado, y permite subir o bajar volumen y brillo sin salir de tus juegos. Tocá el botón ⌂ para abrirlo y arrastralo para moverlo.",
                 font_size=dp(13), color=TEXT_SUB, size_hint=(1, None), height=dp(60), halign="left", valign="top"
             )
             info_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
@@ -2830,6 +2896,10 @@ class SwitchLauncherApp(App):
         sm.add_widget(ImportAppsScreen(name="import_apps"))
         sm.current = "boot"
         return sm
+
+    def on_resume(self):
+        resume_overlay_if_pending()
+        return True
 
     def on_start(self):
         try:

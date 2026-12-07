@@ -18,12 +18,15 @@ icon.filename = %(source.dir)s/assets/app_icon.png
 presplash.color = #EBEBEB
 
 # QUERY_ALL_PACKAGES y REQUEST_INSTALL_PACKAGES necesarios para listar y actualizar apps
-android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,REQUEST_INSTALL_PACKAGES,QUERY_ALL_PACKAGES
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,REQUEST_INSTALL_PACKAGES,QUERY_ALL_PACKAGES,SYSTEM_ALERT_WINDOW,FOREGROUND_SERVICE,POST_NOTIFICATIONS,WRITE_SETTINGS
 android.api = 33
 android.minapi = 24
 android.ndk = 25b
 android.archs = arm64-v8a
 android.accept_sdk_license = True
+
+# Servicio del menu flotante (clase: org.nxdeck.nxdeck.ServiceOverlay)
+services = Overlay:overlay_service.py:foreground
 
 # Lo hace elegible como launcher (boton Home)
 android.manifest.intent_filters = intent_filters.xml
