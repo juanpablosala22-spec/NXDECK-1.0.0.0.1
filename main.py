@@ -14,6 +14,7 @@ import json
 import urllib.request
 import urllib.error
 import threading
+import time
 
 from kivy.app import App
 from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
@@ -422,29 +423,109 @@ def resolve_package_entry(pkg):
         return None, f"Error: {e}"
 
 
+_OVERLAY_PENDING = {"v": False}
+OVERLAY_SERVICE_CLASS = "org.nxdeck.nxdeck.ServiceOverlay"
+
+
+def _overlay_start_service():
+    from jnius import autoclass
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    ServiceOverlay = autoclass(OVERLAY_SERVICE_CLASS)
+    ServiceOverlay.start(PythonActivity.mActivity, "")
+
+
 def request_and_start_overlay():
+    """Pide el permiso de superposicion si falta; si ya esta, arranca el servicio."""
     if IS_PC:
         print("El menú flotante overlay solo funciona en Android.")
         return
     try:
         from jnius import autoclass
-        PythonActivity = autoclass('org.kivy.android.PythonActivity')
-        Settings = autoclass('android.provider.Settings')
-        Uri = autoclass('android.net.Uri')
-        Intent = autoclass('android.content.Intent')
-        
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Settings = autoclass("android.provider.Settings")
+        Uri = autoclass("android.net.Uri")
+        Intent = autoclass("android.content.Intent")
         context = PythonActivity.mActivity
-        
+
+        # Android 13+: sin este permiso la notificacion del servicio no se muestra
+        try:
+            from android.permissions import request_permissions
+            request_permissions(["android.permission.POST_NOTIFICATIONS"])
+        except Exception:
+            pass
+
         if not Settings.canDrawOverlays(context):
+            _OVERLAY_PENDING["v"] = True  # al volver de Ajustes se arranca solo (on_resume)
             intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             Uri.parse("package:" + context.getPackageName()))
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
         else:
-            ServiceOverlay = autoclass('org.nxdeck.nxdeck.ServiceOverlay')
-            ServiceOverlay.start(context, "")
+            _OVERLAY_PENDING["v"] = False
+            _overlay_start_service()
     except Exception as e:
         print(f"Error al iniciar el overlay: {e}")
+
+
+def resume_overlay_if_pending():
+    if IS_PC or not _OVERLAY_PENDING["v"]:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Settings = autoclass("android.provider.Settings")
+        if Settings.canDrawOverlays(PythonActivity.mActivity):
+            _OVERLAY_PENDING["v"] = False
+            _overlay_start_service()
+    except Exception as e:
+        print(f"Error al reanudar el overlay: {e}")
+
+
+def stop_overlay():
+    if IS_PC:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        ServiceOverlay = autoclass(OVERLAY_SERVICE_CLASS)
+        ServiceOverlay.stop(PythonActivity.mActivity)
+    except Exception as e:
+        print(f"Error al detener el overlay: {e}")
+
+
+def read_overlay_log():
+    if IS_PC:
+        return "Solo disponible en Android."
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        path = str(PythonActivity.mActivity.getFilesDir().getAbsolutePath()) + "/overlay_log.txt"
+        if not os.path.exists(path):
+            return "Sin registro todavía: el servicio nunca arrancó (revisá permisos / que el APK incluya el servicio)."
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read().strip()
+        return txt[-1500:] or "El registro está vacío."
+    except Exception as e:
+        return f"No se pudo leer el registro: {e}"
+
+
+def request_write_settings():
+    """Permiso para que el menu flotante pueda cambiar el brillo."""
+    if IS_PC:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Settings = autoclass("android.provider.Settings")
+        Uri = autoclass("android.net.Uri")
+        Intent = autoclass("android.content.Intent")
+        context = PythonActivity.mActivity
+        intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                        Uri.parse("package:" + context.getPackageName()))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    except Exception as e:
+        print(f"Error al pedir permiso de brillo: {e}")
 
 
 def _ssl_context():
@@ -671,6 +752,137 @@ def _launch_pc_app(app_key):
     return False
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# RECIENTES Y TIEMPO DE JUEGO
+# ─────────────────────────────────────────────────────────────────────────────
+RECENT_MAX = 40
+_PT_BACKFILL_MS = 7 * 24 * 3600 * 1000
+
+
+def _stat_key(data):
+    pkg = data.get("pkg") or ""
+    if pkg:
+        return pkg.split("/", 1)[0]
+    return str(data.get("pc") or data.get("name") or "")
+
+
+def format_playtime(ms):
+    mins = int(ms // 60000)
+    if mins < 1:
+        return "menos de 1 min"
+    h, m = divmod(mins, 60)
+    if h == 0:
+        return f"{m} min"
+    if m == 0:
+        return f"{h} h"
+    return f"{h} h {m} min"
+
+
+def _accumulate(events, totals, active, cursor, now):
+    """Suma tiempo en primer plano por paquete.
+    events: [(ts_ms, tipo, pkg, clase)] ordenados. tipo 1=resumed, 2=paused, 23=stopped,
+    16=pantalla apagada, 26=apagado. active: [[pkg, clase], ...] abiertas en la pasada anterior.
+    Devuelve (totals, active) para guardar y seguir en la proxima pasada."""
+    act = {(p, c) for p, c in active}
+    cnt, since = {}, {}
+    for p, c in act:
+        cnt[p] = cnt.get(p, 0) + 1
+        since[p] = cursor
+    for ts, et, pkg, cls in events:
+        if et == 1:
+            if (pkg, cls) not in act:
+                act.add((pkg, cls))
+                if cnt.get(pkg, 0) == 0:
+                    since[pkg] = ts
+                cnt[pkg] = cnt.get(pkg, 0) + 1
+        elif et in (2, 23):
+            if (pkg, cls) in act:
+                act.discard((pkg, cls))
+                cnt[pkg] -= 1
+                if cnt[pkg] == 0:
+                    totals[pkg] = totals.get(pkg, 0) + max(0, ts - since[pkg])
+        elif et in (16, 26):
+            for p in [p for p, n in cnt.items() if n > 0]:
+                totals[p] = totals.get(p, 0) + max(0, ts - since[p])
+                cnt[p] = 0
+            act.clear()
+    for p, n in cnt.items():
+        if n > 0:
+            totals[p] = totals.get(p, 0) + max(0, now - since[p])
+    return totals, [[p, c] for p, c in sorted(act)]
+
+
+def usage_access_granted():
+    if IS_PC:
+        return False
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Context = autoclass("android.content.Context")
+        ctx = PythonActivity.mActivity
+        ops = ctx.getSystemService(Context.APP_OPS_SERVICE)
+        uid = ctx.getApplicationInfo().uid
+        return ops.checkOpNoThrow("android:get_usage_stats", uid, ctx.getPackageName()) == 0
+    except Exception as e:
+        print(f"Error comprobando acceso de uso: {e}")
+        return False
+
+
+def request_usage_access():
+    if IS_PC:
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Settings = autoclass("android.provider.Settings")
+        Intent = autoclass("android.content.Intent")
+        intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        PythonActivity.mActivity.startActivity(intent)
+    except Exception as e:
+        print(f"Error al pedir acceso de uso: {e}")
+
+
+def _query_usage_events(begin, end):
+    from jnius import autoclass
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    Event = autoclass("android.app.usage.UsageEvents$Event")
+    usm = PythonActivity.mActivity.getSystemService("usagestats")
+    evs = usm.queryEvents(begin, end)
+    e = Event()
+    out = []
+    while evs.hasNextEvent():
+        evs.getNextEvent(e)
+        t = int(e.getEventType())
+        if t in (1, 2, 16, 23, 26):
+            out.append((int(e.getTimeStamp()), t, str(e.getPackageName() or ""), str(e.getClassName() or "")))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def record_launch(data):
+    """Pone la app lanzada primera en la fila (se guarda el orden de recientes)."""
+    try:
+        key = _stat_key(data)
+        app = App.get_running_app()
+        if not key or not app:
+            return
+        order = [k for k in (app.config_data.get("recent_order") or []) if k != key]
+        order.insert(0, key)
+        app.config_data["recent_order"] = order[:RECENT_MAX]
+        app.save_config()
+
+        def _reorder(dt):
+            try:
+                app.root.get_screen("home").reload_games(select_first=True)
+            except Exception:
+                pass
+
+        Clock.schedule_once(_reorder, 0.6)
+    except Exception as e:
+        print(f"Error registrando lanzamiento: {e}")
+
+
 def launch(data):
     action = data.get("action")
     if action:
@@ -681,6 +893,8 @@ def launch(data):
                     return
         except Exception:
             pass
+
+    record_launch(data)
 
     if is_pc_mode():
         pc = data.get("pc")
@@ -1136,7 +1350,7 @@ class HomeScreen(Screen):
         self.reload_games()
         self._reflow()
 
-    def reload_games(self):
+    def reload_games(self, select_first=False):
         cfg = _get_app_config()
         imported = cfg.get("imported_apps") or []
         hidden = set(cfg.get("hidden_apps") or [])
@@ -1160,7 +1374,14 @@ class HomeScreen(Screen):
             seen_pkgs.add(base)
             combined.append(imp)
 
+        order = cfg.get("recent_order") or []
+        if order:
+            rank = {k: i for i, k in enumerate(order)}
+            combined.sort(key=lambda g: rank.get(_stat_key(g), 10 ** 6))  # estable: el resto conserva su orden
+
         self._games_data = combined
+        if select_first:
+            self.game_sel = 0
         self.grid.clear_widgets()
         self._gtiles.clear()
 
@@ -1175,8 +1396,52 @@ class HomeScreen(Screen):
         else:
             self.game_sel = 0
 
+        if select_first:
+            try:
+                self.scroll.scroll_x = 0
+            except Exception:
+                pass
         self._update_games()
         self._update_dock()
+
+    def refresh_playtime(self):
+        """Suma el tiempo de juego nuevo (UsageStats) en segundo plano y refresca el titulo."""
+        if IS_PC or getattr(self, "_pt_busy", False) or not usage_access_granted():
+            return
+        app = App.get_running_app()
+        if not app:
+            return
+        cfg = app.config_data
+        snap_totals = dict(cfg.get("playtime_ms") or {})
+        snap_active = list(cfg.get("pt_active") or [])
+        snap_cursor = int(cfg.get("pt_cursor") or 0)
+        self._pt_busy = True
+
+        def worker():
+            res = None
+            try:
+                now = int(time.time() * 1000)
+                cursor = snap_cursor or (now - _PT_BACKFILL_MS)
+                events = _query_usage_events(cursor + 1 if snap_cursor else cursor, now)
+                totals, active = _accumulate(events, snap_totals, snap_active, cursor, now)
+                res = (totals, active, now)
+            except Exception as e:
+                print(f"Error actualizando tiempo de juego: {e}")
+            Clock.schedule_once(lambda dt: self._apply_playtime(res), 0)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_playtime(self, res):
+        self._pt_busy = False
+        app = App.get_running_app()
+        if not res or not app:
+            return
+        totals, active, now = res
+        app.config_data["playtime_ms"] = {k: v for k, v in totals.items() if v > 0}
+        app.config_data["pt_active"] = active
+        app.config_data["pt_cursor"] = now
+        app.save_config()
+        self._update_games()
 
     def _reflow(self):
         if not self._root:
@@ -1383,7 +1648,12 @@ class HomeScreen(Screen):
             t.selected = (i == self.game_sel) and (self._focus == "games")
 
         if self._gtiles and self._focus == "games":
-            self._sel_title.text = self._gtiles[self.game_sel].data.get("name", "")
+            gdata = self._gtiles[self.game_sel].data
+            ttxt = gdata.get("name", "")
+            ms = (_get_app_config().get("playtime_ms") or {}).get(_stat_key(gdata), 0)
+            if not IS_PC and ms >= 60000:
+                ttxt += f"   -   {format_playtime(ms)} jugados"
+            self._sel_title.text = ttxt
             self._sel_title.opacity = 1
         else:
             self._sel_title.opacity = 0
@@ -1574,6 +1844,7 @@ class HomeScreen(Screen):
     def on_enter(self):
         play_sound("Home.wav")
         self.reload_games()
+        self.refresh_playtime()
         self.opacity = 0
         Animation(opacity=1, duration=0.35).start(self)
 
@@ -2115,9 +2386,20 @@ class SettingsScreen(Screen):
         elif cat == "overlay":
             header("Menú Flotante sobre Juegos (Overlay)")
             row_button("Activar Menú Flotante y Permisos", lambda: request_and_start_overlay(), accent=True)
+            row_button("Detener Menú Flotante", lambda: stop_overlay())
+            row_button("Permiso para controlar el brillo", lambda: request_write_settings())
+
+            diag_lbl = Label(
+                text="", font_size=dp(11), color=TEXT_SUB, size_hint=(1, None), height=dp(320),
+                halign="left", valign="top",
+            )
+            diag_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+            row_button("Ver diagnóstico del Menú Flotante",
+                       lambda: setattr(diag_lbl, "text", read_overlay_log()))
+            self._right.add_widget(diag_lbl)
             
             info_lbl = Label(
-                text="El menú flotante te permite ver la hora, batería, temperatura y controlar el brillo o volumen sin salir de tus juegos o emuladores favoritos.",
+                text="El menú flotante muestra hora, batería, temperatura, red y mando conectado, y permite subir o bajar volumen y brillo sin salir de tus juegos. Tocá el botón ⌂ para abrirlo y arrastralo para moverlo.",
                 font_size=dp(13), color=TEXT_SUB, size_hint=(1, None), height=dp(60), halign="left", valign="top"
             )
             info_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
@@ -2145,6 +2427,8 @@ class SettingsScreen(Screen):
                 btn.bind(on_release=lambda *a, mk=m_key: self._set_mode(mk))
                 row.add_widget(btn)
             self._right.add_widget(row)
+            row_button("Activar tiempo de juego (permiso de uso)", lambda: request_usage_access(), accent=True)
+            row_button("Reiniciar tiempo de juego", lambda: self._reset_playtime())
             row_button("Guardar configuración actual", lambda: self._save())
 
         elif cat == "acerca":
@@ -2179,6 +2463,17 @@ class SettingsScreen(Screen):
         if not app or not app.open_system_settings(kind):
             play_sound("Error.wav")
             self._toast_msg("Acceso directo no disponible en este dispositivo.")
+
+    def _reset_playtime(self):
+        app = App.get_running_app()
+        if not app:
+            return
+        app.config_data["playtime_ms"] = {}
+        app.config_data["pt_active"] = []
+        app.config_data["pt_cursor"] = int(time.time() * 1000)
+        app.save_config()
+        play_sound("Enter & Back.wav")
+        self._toast_msg("Tiempo de juego reiniciado.")
 
     def _set_sound_enabled(self, v):
         play_sound("Enter & Back.wav")
@@ -2830,6 +3125,14 @@ class SwitchLauncherApp(App):
         sm.add_widget(ImportAppsScreen(name="import_apps"))
         sm.current = "boot"
         return sm
+
+    def on_resume(self):
+        resume_overlay_if_pending()
+        try:
+            self.root.get_screen("home").refresh_playtime()
+        except Exception:
+            pass
+        return True
 
     def on_start(self):
         try:
