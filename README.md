@@ -5,7 +5,7 @@
 **Un launcher estilo consola para Android, pensado para jugar con mando.**
 Tarjetas grandes, dock inferior, menú flotante sobre cualquier app y tiempo de juego por título.
 
-[![Build NXDeck APK](https://github.com/juanpablosala22-spec/NXDECK-1.0.0.1/actions/workflows/build.yml/badge.svg)](https://github.com/juanpablosala22-spec/NXDECK-1.0.0.1/actions/workflows/build.yml)
+[![Build NXDeck APK](https://github.com/juanpablosala22-spec/NXDECK-1.0.0.0.1/actions/workflows/build.yml/badge.svg)](https://github.com/juanpablosala22-spec/NXDECK-1.0.0.0.1/actions/workflows/build.yml)
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![Kivy](https://img.shields.io/badge/Kivy-2.3.0-0A9EDC)
@@ -97,12 +97,31 @@ Los permisos especiales (superposición, brillo y estadísticas de uso) los conc
 
 NXDeck consulta `releases/latest` de este repositorio y compara el tag con su versión interna.
 
-Para publicar una actualización:
+Para publicar una actualización basta con subir un tag:
 
-1. Subí `version` en `buildozer.spec` y `CURRENT_VERSION` en `main.py` al mismo valor.
-2. Compilá el APK (ver abajo).
-3. En GitHub: **Releases → Draft a new release**, creá un tag **mayor** al anterior (por ejemplo `v0.2.0`), adjuntá el `.apk` como asset y publicá. No lo marques como pre-release ni lo dejes como borrador: la API `latest` los ignora.
-4. En la app: **Ajustes → Acerca de → Buscar actualizaciones (OTA)**.
+```bash
+git tag v0.6.0
+git push origin v0.6.0
+```
+
+GitHub Actions compila el APK con esa versión (la toma del tag, no hace falta editar nada), crea la release y le adjunta el `.apk`. Después, en la app: **Ajustes → Acerca de → Buscar actualizaciones (OTA)**.
+
+- El tag tiene que ser **mayor** al anterior y con formato `vX.Y.Z`.
+- Las releases en borrador o marcadas como pre-release no cuentan: la API `latest` las ignora.
+- Para que Android acepte instalar la actualización encima de la versión anterior, todos los APK tienen que estar **firmados con la misma clave**. Mirá la sección de abajo.
+
+### Firma estable (una sola vez)
+
+Sin una clave fija, cada compilación de GitHub Actions sale firmada con una clave distinta y Android responde "app no instalada". Para evitarlo:
+
+```bash
+keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey \
+  -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+  -dname "CN=Android Debug,O=Android,C=US"
+base64 -w0 debug.keystore
+```
+
+Copiá la salida y guardala en **Settings → Secrets and variables → Actions** con el nombre `DEBUG_KEYSTORE_B64`. Guardá también una copia del archivo `debug.keystore` en un lugar seguro y **no lo subas al repositorio**. La primera vez que cambies de clave tenés que desinstalar la app e instalar la nueva; a partir de ahí las actualizaciones entran encima.
 
 Si el instalador automático no se puede abrir, la app abre la descarga del APK en el navegador para que lo instales a mano.
 
@@ -157,4 +176,6 @@ En PC el launcher arranca en modo escritorio; las funciones propias de Android (
 
 NXDeck es un proyecto personal y de hobby. No está afiliado, asociado ni respaldado por ninguna empresa de consolas o videojuegos; todos los nombres y marcas pertenecen a sus respectivos dueños. No incluye ni distribuye juegos, ROMs ni BIOS.
 
+## 📄 Licencia
 
+Pendiente de definir. Si querés que otras personas puedan usar o modificar el código, agregá un archivo `LICENSE` (por ejemplo MIT).

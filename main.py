@@ -64,7 +64,9 @@ ICON_DIR = os.path.join(APP_DIR, "assets", "icons")
 _ICON_TEX_CACHE = {}
 _ANDROID_PKG_TEX_CACHE = {}
 
-CURRENT_VERSION = "0.1.0"
+CURRENT_VERSION = "0.5.0"  # el workflow la reemplaza con el tag al publicar (vX.Y.Z)
+GITHUB_OWNER = "juanpablosala22-spec"
+GITHUB_REPO = "NXDECK-1.0.0.0.1"
 
 
 def _get_app_config():
@@ -569,7 +571,7 @@ def check_github_update(current_version, repo_owner, repo_name, callback):
             Clock.schedule_once(lambda dt: callback(has_update, latest_tag, apk_url), 0)
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                msg = "No hay releases publicadas (o el repo es privado)."
+                msg = f"No se encontró {repo_owner}/{repo_name} o no tiene releases publicadas."
             else:
                 msg = f"GitHub respondió HTTP {e.code}."
             print(f"Error al comprobar actualizaciones: {e}")
@@ -2452,9 +2454,9 @@ class SettingsScreen(Screen):
                         else:
                             self._toast_msg("No se encontró el archivo APK en la release.")
                     else:
-                        self._toast_msg("Tu launcher está actualizado.")
+                        self._toast_msg(f"Tu launcher está actualizado (v{CURRENT_VERSION}, última publicada v{new_version}).")
                 
-                check_github_update(CURRENT_VERSION, "juanpablosala22-spec", "NXDECK-1.0.0.1", cb)
+                check_github_update(CURRENT_VERSION, GITHUB_OWNER, GITHUB_REPO, cb)
 
             row_button("Buscar actualizaciones (OTA)", check_updates_action, accent=True)
 

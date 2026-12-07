@@ -2,7 +2,7 @@
 title = NXDeck
 package.name = nxdeck
 package.domain = org.nxdeck
-version = 0.1.0
+version = 0.5.0
 
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,wav,json,kv,ttf
