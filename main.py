@@ -26,6 +26,7 @@ from kivy.uix.widget import Widget
 from kivy.uix.button import Button
 from kivy.uix.checkbox import CheckBox
 from kivy.uix.slider import Slider
+from kivy.uix.textinput import TextInput
 from kivy.core.window import Window
 from kivy.core.image import Image as CoreImage
 from kivy.core.audio import SoundLoader
@@ -41,7 +42,16 @@ from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 
 # En Android platform.system() devuelve "Linux", asi que hay que detectarlo aparte
-IS_ANDROID = ("ANDROID_ARGUMENT" in os.environ) or ("ANDROID_PRIVATE" in os.environ) or ("ANDROID_STORAGE" in os.environ)
+try:
+    from kivy.utils import platform as _kivy_platform
+except Exception:
+    _kivy_platform = ""
+IS_ANDROID = (
+    _kivy_platform == "android"
+    or "ANDROID_ARGUMENT" in os.environ
+    or "ANDROID_PRIVATE" in os.environ
+    or "ANDROID_STORAGE" in os.environ
+)
 IS_PC = (not IS_ANDROID) and platform.system() in ("Windows", "Darwin", "Linux")
 
 if IS_PC:
@@ -252,62 +262,164 @@ def fetch_weather_data(callback):
     threading.Thread(target=worker, daemon=True).start()
 
 
-def get_installed_android_apps():
-    apps = []
+# Apps conocidas: se prueban una a una si los metodos de escaneo general no devuelven nada
+KNOWN_APPS = [
+    ("com.google.android.youtube", "YouTube"),
+    ("com.netflix.mediaclient", "Netflix"),
+    ("com.spotify.music", "Spotify"),
+    ("com.android.chrome", "Chrome"),
+    ("org.mozilla.firefox", "Firefox"),
+    ("com.disney.disneyplus", "Disney+"),
+    ("com.amazon.avod.thirdpartyclient", "Prime Video"),
+    ("tv.twitch.android.app", "Twitch"),
+    ("com.discord", "Discord"),
+    ("com.whatsapp", "WhatsApp"),
+    ("com.google.android.apps.youtube.music", "YouTube Music"),
+    ("com.microsoft.xboxone.smartglass", "Xbox"),
+    ("com.limelight", "Moonlight"),
+    ("com.valvesoftware.steamlink", "Steam Link"),
+    ("com.playstation.remoteplay", "PS Remote Play"),
+    ("com.retroarch", "RetroArch"),
+    ("com.retroarch.aarch64", "RetroArch (64 bits)"),
+    ("org.dolphinemu.dolphinemu", "Dolphin"),
+    ("org.ppsspp.ppsspp", "PPSSPP"),
+    ("xyz.aethersx2.android", "AetherSX2"),
+    ("com.winlator", "Winlator"),
+    ("com.android.vending", "Play Store"),
+]
+
+
+def _pkg_base(p):
+    return str(p or "").split("/", 1)[0]
+
+
+def _make_app_entry(pkg, label, activity=""):
+    return {
+        "name": label or pkg,
+        "icon": "android_app",
+        "color": [0.12, 0.36, 0.78, 1],
+        "pkg": f"{pkg}/{activity}" if activity else pkg,
+        "pc": None,
+        "imported": True,
+    }
+
+
+def scan_installed_apps():
+    """Devuelve (apps, diag). Prueba 3 estrategias; diag explica que paso en cada una."""
+    apps, diag = [], []
     if IS_PC:
-        return apps
+        return apps, ["IS_PC=True (modo PC)"]
+
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         Intent = autoclass("android.content.Intent")
-        PackageManager = autoclass("android.content.pm.PackageManager")
-
         context = PythonActivity.mActivity
         pm = context.getPackageManager()
-        my_pkg = context.getPackageName()
-
-        intent = Intent(Intent.ACTION_MAIN, None)
-        intent.addCategory(Intent.CATEGORY_LAUNCHER)
-        
-        # Usar MATCH_ALL (0x00010000) si es necesario para evitar filtros estrictos de visibilidad
-        resolve_list = pm.queryIntentActivities(intent, 0)
-        if not resolve_list:
-            return apps
-
-        seen = set()
-        count = resolve_list.size()
-        for i in range(count):
-            try:
-                ri = resolve_list.get(i)
-                if not ri or not ri.activityInfo:
-                    continue
-                act_info = ri.activityInfo
-                pkg = str(act_info.packageName)
-                if not pkg or pkg == my_pkg or pkg in seen:
-                    continue
-                seen.add(pkg)
-
-                label_obj = ri.loadLabel(pm)
-                label = str(label_obj.toString()) if label_obj else pkg
-                
-                activity = str(act_info.name) if act_info.name else ""
-                full_component = f"{pkg}/{activity}" if activity else pkg
-
-                apps.append({
-                    "name": label,
-                    "icon": "android_app",
-                    "color": [0.12, 0.36, 0.78, 1],
-                    "pkg": full_component,
-                    "pc": None,
-                    "imported": True,
-                })
-            except Exception:
-                continue
-
-        apps.sort(key=lambda x: x["name"].lower())
+        my_pkg = str(context.getPackageName())
+        try:
+            diag.append("API " + str(autoclass("android.os.Build$VERSION").SDK_INT))
+        except Exception:
+            pass
     except Exception as e:
-        print(f"Error escaneando apps: {e}")
+        return apps, [f"init: {e}"]
+
+    seen = set()
+
+    def add(pkg, label, activity=""):
+        if not pkg or pkg == my_pkg or pkg in seen:
+            return
+        seen.add(pkg)
+        apps.append(_make_app_entry(pkg, label, activity))
+
+    # A: todas las actividades con categoria LAUNCHER
+    try:
+        intent = Intent(Intent.ACTION_MAIN)
+        intent.addCategory(Intent.CATEGORY_LAUNCHER)
+        lst = pm.queryIntentActivities(intent, 0)
+        n = lst.size() if lst is not None else 0
+        diag.append(f"A:{n}")
+        errs = 0
+        for i in range(n):
+            try:
+                ri = lst.get(i)
+                ai = ri.activityInfo
+                pkg = str(ai.packageName)
+                act = str(ai.name) if ai.name else ""
+                try:
+                    label = str(ri.loadLabel(pm).toString())
+                except Exception:
+                    label = pkg
+                add(pkg, label, act)
+            except Exception as e:
+                errs += 1
+                if errs == 1:
+                    diag.append(f"A item: {e}")
+    except Exception as e:
+        diag.append(f"A fallo: {e}")
+
+    # B: todos los paquetes instalados que tengan intent de lanzamiento
+    if not apps:
+        try:
+            infos = pm.getInstalledApplications(0)
+            n = infos.size() if infos is not None else 0
+            diag.append(f"B:{n}")
+            errs = 0
+            for i in range(n):
+                try:
+                    ai = infos.get(i)
+                    pkg = str(ai.packageName)
+                    if pm.getLaunchIntentForPackage(pkg) is None:
+                        continue
+                    add(pkg, str(pm.getApplicationLabel(ai).toString()))
+                except Exception as e:
+                    errs += 1
+                    if errs == 1:
+                        diag.append(f"B item: {e}")
+        except Exception as e:
+            diag.append(f"B fallo: {e}")
+
+    # C: catalogo de apps conocidas
+    if not apps:
+        found = 0
+        for pkg, name in KNOWN_APPS:
+            try:
+                if pm.getLaunchIntentForPackage(pkg) is not None:
+                    add(pkg, name)
+                    found += 1
+            except Exception:
+                pass
+        diag.append(f"C:{found}")
+
+    apps.sort(key=lambda x: x["name"].lower())
+    return apps, diag
+
+
+def get_installed_android_apps():
+    apps, _ = scan_installed_apps()
     return apps
+
+
+def resolve_package_entry(pkg):
+    """Valida un paquete escrito a mano. Devuelve (entrada, error)."""
+    pkg = _pkg_base(str(pkg).strip())
+    if not pkg or "." not in pkg:
+        return None, "Escribi el nombre del paquete (ej: com.limelight)"
+    if IS_PC:
+        return _make_app_entry(pkg, pkg), None
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        pm = PythonActivity.mActivity.getPackageManager()
+        if pm.getLaunchIntentForPackage(pkg) is None:
+            return None, f"'{pkg}' no esta instalada o no se puede abrir"
+        try:
+            label = str(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString())
+        except Exception:
+            label = pkg
+        return _make_app_entry(pkg, label), None
+    except Exception as e:
+        return None, f"Error: {e}"
 
 
 def request_and_start_overlay():
@@ -1487,9 +1599,11 @@ class ImportAppsScreen(Screen):
         self._installed = []
         self._selected_idx = 0
         self._rows = []
+        self._scan_id = 0
         self._build()
         Window.bind(on_key_down=self._key, on_joy_button_down=self._joy_down, on_joy_hat=self._joy_hat)
 
+    # ── construccion ──────────────────────────────────────────────────────
     def _build(self):
         root = FloatLayout()
         with root.canvas.before:
@@ -1512,17 +1626,38 @@ class ImportAppsScreen(Screen):
         root.add_widget(top)
 
         self._info = Label(
-            text="Selecciona las aplicaciones que deseas mostrar en el menú principal:",
-            font_size=dp(13), color=TEXT_SUB, size_hint=(1, None), height=dp(28),
-            pos_hint={"x": 0, "top": 0.89}, halign="center",
+            text="", font_size=dp(13), color=TEXT_SUB, size_hint=(0.88, None), height=dp(34),
+            pos_hint={"center_x": 0.5, "top": 0.89}, halign="center", valign="middle",
         )
+        self._info.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._info)
 
-        self._scroll = ScrollView(size_hint=(0.88, 0.72), pos_hint={"center_x": 0.5, "y": 0.10})
+        self._scroll = ScrollView(size_hint=(0.88, 0.56), pos_hint={"center_x": 0.5, "y": 0.20})
         self._list_box = GridLayout(cols=1, spacing=dp(8), size_hint_y=None, padding=[dp(8), dp(8)])
         self._list_box.bind(minimum_height=self._list_box.setter("height"))
         self._scroll.add_widget(self._list_box)
         root.add_widget(self._scroll)
+
+        # Barra inferior: añadir por paquete + reescanear
+        bottom = BoxLayout(orientation="horizontal", size_hint=(0.88, None), height=dp(46),
+                           spacing=dp(8), pos_hint={"center_x": 0.5, "y": 0.05})
+        self._pkg_input = TextInput(
+            hint_text="Paquete manual (ej: com.limelight)", multiline=False,
+            write_tab=False, font_size=dp(14), padding=[dp(10), dp(12)],
+        )
+        self._pkg_input.bind(on_text_validate=lambda *a: self._add_manual())
+        bottom.add_widget(self._pkg_input)
+
+        btn_add = Button(text="+ Añadir", size_hint=(None, 1), width=dp(110),
+                         background_normal="", background_color=NGRN, color=WHITE, bold=True)
+        btn_add.bind(on_release=lambda *a: self._add_manual())
+        bottom.add_widget(btn_add)
+
+        btn_rescan = Button(text="Reescanear", size_hint=(None, 1), width=dp(120),
+                            background_normal="", background_color=SEL_CYAN, color=WHITE, bold=True)
+        btn_rescan.bind(on_release=lambda *a: self._scan_apps())
+        bottom.add_widget(btn_rescan)
+        root.add_widget(bottom)
 
         self.add_widget(root)
 
@@ -1536,109 +1671,184 @@ class ImportAppsScreen(Screen):
         play_sound("enter-User.wav")
         self._scan_apps()
 
+    # ── escaneo (en segundo plano) ────────────────────────────────────────
     def _scan_apps(self):
-        if is_pc_mode():
-            self._installed = [
-                {"name": "Google Chrome", "icon": "android_app", "color": [0.15, 0.45, 0.85, 1],
-                 "pkg": "com.android.chrome", "pc": "https://google.com", "imported": True},
-                {"name": "YouTube", "icon": "android_app", "color": [0.85, 0.10, 0.12, 1],
-                 "pkg": "com.google.android.youtube", "pc": "https://youtube.com", "imported": True},
-                {"name": "Spotify", "icon": "android_app", "color": [0.10, 0.72, 0.35, 1],
-                 "pkg": "com.spotify.music", "pc": "https://open.spotify.com", "imported": True},
-            ]
-        else:
-            self._installed = get_installed_android_apps()
+        self._scan_id += 1
+        sid = self._scan_id
+        pc = is_pc_mode()
+        self._info.text = "Escaneando aplicaciones..."
 
+        def worker():
+            try:
+                if pc:
+                    apps = [
+                        _make_app_entry("com.android.chrome", "Google Chrome"),
+                        _make_app_entry("com.google.android.youtube", "YouTube"),
+                        _make_app_entry("com.spotify.music", "Spotify"),
+                    ]
+                    for a in apps:
+                        a["pc"] = {"com.android.chrome": "https://google.com",
+                                   "com.google.android.youtube": "https://youtube.com",
+                                   "com.spotify.music": "https://open.spotify.com"}[a["pkg"]]
+                    diag = ["modo PC"]
+                else:
+                    apps, diag = scan_installed_apps()
+            except Exception as e:
+                apps, diag = [], [f"scan: {e}"]
+            Clock.schedule_once(lambda dt: self._apply_scan(sid, apps, diag), 0)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_scan(self, sid, apps, diag):
+        if sid != self._scan_id:
+            return
+        cfg = _get_app_config()
+        scanned = {_pkg_base(a["pkg"]) for a in apps}
+        # las ya importadas que no salieron en el escaneo (ej: añadidas a mano) siguen visibles
+        extras = [x for x in (cfg.get("imported_apps") or []) if _pkg_base(x.get("pkg")) not in scanned]
+        self._installed = list(apps) + extras
         self._selected_idx = 0
+        if apps:
+            self._info.text = f"{len(apps)} aplicaciones encontradas. Elegi las que querés ver en el menú."
+        else:
+            self._info.text = ("No se encontraron aplicaciones.  " + " | ".join(diag))[:260]
         self._populate()
+
+    # ── lista ─────────────────────────────────────────────────────────────
+    def _imported_bases(self):
+        cfg = _get_app_config()
+        return {_pkg_base(x.get("pkg")) for x in (cfg.get("imported_apps") or [])}
 
     def _populate(self):
         self._list_box.clear_widgets()
-        self._rows.clear()
-
-        if not self._installed:
-            self._list_box.add_widget(Label(
-                text="No se encontraron aplicaciones adicionales instaladas.",
-                font_size=dp(14), color=TEXT_SUB, size_hint_y=None, height=dp(60)
-            ))
-            return
-
-        cfg = _get_app_config()
-        imported_pkgs = {x.get("pkg") for x in (cfg.get("imported_apps") or [])}
+        self._rows = []
+        imported = self._imported_bases()
 
         for idx, app_item in enumerate(self._installed):
-            is_added = app_item["pkg"] in imported_pkgs
-            is_sel = (idx == self._selected_idx)
-
+            is_added = _pkg_base(app_item["pkg"]) in imported
             row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(52),
                             padding=[dp(14), dp(6)], spacing=dp(12))
             with row.canvas.before:
-                Color(*(SEL_CYAN if is_sel else SURFACE))
+                bg_color = Color(*SURFACE)
                 bg_rect = RoundedRectangle(pos=row.pos, size=row.size, radius=[dp(8)])
             row.bind(pos=lambda inst, val, r=bg_rect: setattr(r, "pos", val),
                      size=lambda inst, val, r=bg_rect: setattr(r, "size", val))
 
-            lbl = Label(
-                text=app_item["name"],
-                font_size=dp(15),
-                bold=is_sel,
-                color=WHITE if is_sel else TEXT_MAIN,
-                halign="left",
-                valign="middle",
-            )
+            lbl = Label(text=app_item["name"], font_size=dp(15), color=TEXT_MAIN,
+                        halign="left", valign="middle")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             row.add_widget(lbl)
 
             status_btn = Button(
-                text="✓ En el menú" if is_added else "+ Añadir",
-                size_hint=(None, 1),
-                width=dp(135),
-                background_normal="",
-                background_color=NGRN if is_added else (0.30, 0.30, 0.36, 1),
-                color=WHITE,
-                bold=True,
+                size_hint=(None, 1), width=dp(135), background_normal="", color=WHITE, bold=True,
             )
             status_btn.bind(on_release=lambda *a, i=idx: self._toggle_app(i))
             row.add_widget(status_btn)
 
             self._list_box.add_widget(row)
-            self._rows.append(row)
+            self._rows.append({"row": row, "bg": bg_color, "lbl": lbl, "btn": status_btn})
+            self._style_btn(idx, is_added)
 
+        self._select(self._selected_idx, scroll=False)
+
+    def _style_btn(self, idx, is_added):
+        btn = self._rows[idx]["btn"]
+        btn.text = "✓ En el menú" if is_added else "+ Añadir"
+        btn.background_color = NGRN if is_added else (0.30, 0.30, 0.36, 1)
+
+    def _select(self, idx, scroll=True):
+        if not self._rows:
+            return
+        idx = max(0, min(idx, len(self._rows) - 1))
+        self._selected_idx = idx
+        for i, r in enumerate(self._rows):
+            sel = (i == idx)
+            r["bg"].rgba = SEL_CYAN if sel else SURFACE
+            r["lbl"].color = WHITE if sel else TEXT_MAIN
+            r["lbl"].bold = sel
+        if scroll:
+            row = self._rows[idx]["row"]
+            Clock.schedule_once(lambda dt: self._scroll.scroll_to(row, padding=dp(12), animate=False), 0)
+
+    def _move(self, delta):
+        if not self._installed:
+            return
+        play_sound("moverse entre tarjetas.wav")
+        self._select(self._selected_idx + delta)
+
+    # ── añadir / quitar ───────────────────────────────────────────────────
     def _toggle_app(self, idx):
         if idx < 0 or idx >= len(self._installed):
             return
-        self._selected_idx = idx
         item = self._installed[idx]
         app = App.get_running_app()
         if not app:
             return
-
+        base = _pkg_base(item["pkg"])
         imported = list(app.config_data.get("imported_apps") or [])
-        exists = [x for x in imported if x.get("pkg") == item["pkg"]]
-        if exists:
-            imported = [x for x in imported if x.get("pkg") != item["pkg"]]
+        if any(_pkg_base(x.get("pkg")) == base for x in imported):
+            imported = [x for x in imported if _pkg_base(x.get("pkg")) != base]
+            added = False
         else:
-            imported.append(item)
-
+            imported.append(dict(item))
+            added = True
         app.config_data["imported_apps"] = imported
         app.save_config()
-        self._populate()
+        self._select(idx, scroll=False)
+        self._style_btn(idx, added)
+        self._info.text = f"{item['name']}: {'añadida al menú' if added else 'quitada del menú'}"
+        try:
+            home = self.manager.get_screen("home") if self.manager else None
+            if home and hasattr(home, "reload_games"):
+                home.reload_games()
+        except Exception:
+            pass
 
+    def _add_manual(self):
+        entry, err = resolve_package_entry(self._pkg_input.text)
+        if err:
+            play_sound("Error.wav")
+            self._info.text = err
+            return
+        app = App.get_running_app()
+        if not app:
+            return
+        base = _pkg_base(entry["pkg"])
+        imported = list(app.config_data.get("imported_apps") or [])
+        if not any(_pkg_base(x.get("pkg")) == base for x in imported):
+            imported.append(entry)
+            app.config_data["imported_apps"] = imported
+            app.save_config()
+        self._pkg_input.text = ""
+        self._pkg_input.focus = False
+        if not any(_pkg_base(x["pkg"]) == base for x in self._installed):
+            self._installed.append(entry)
+        self._populate()
+        self._info.text = f"{entry['name']}: añadida al menú"
+        try:
+            home = self.manager.get_screen("home") if self.manager else None
+            if home and hasattr(home, "reload_games"):
+                home.reload_games()
+        except Exception:
+            pass
+
+    # ── entrada de teclado / mando ────────────────────────────────────────
     def _key(self, window, key, scancode, codepoint, modifier):
-        play_sound("moverse entre tarjetas.wav")
         if self.manager and self.manager.current != "import_apps":
             return False
+        if self._pkg_input.focus:
+            if key == 27:
+                self._pkg_input.focus = False
+                return True
+            return False
+        play_sound("moverse entre tarjetas.wav")
         if key in (274, ord('s')):
-            if self._installed:
-                self._selected_idx = min(self._selected_idx + 1, len(self._installed) - 1)
-                self._populate()
+            self._move(1)
         elif key in (273, ord('w')):
-            if self._installed:
-                self._selected_idx = max(self._selected_idx - 1, 0)
-                self._populate()
+            self._move(-1)
         elif key in (13, ord('z'), ord(' ')):
             self._toggle_app(self._selected_idx)
-        elif key in (27,):
+        elif key == 27:
             self._go_back()
         else:
             return False
@@ -1651,30 +1861,25 @@ class ImportAppsScreen(Screen):
             self._toggle_app(self._selected_idx)
         elif buttonid == 1:
             self._go_back()
-        elif buttonid == 11 and self._installed:
-            play_sound("moverse entre tarjetas.wav")
-            self._selected_idx = max(self._selected_idx - 1, 0)
-            self._populate()
-        elif buttonid == 12 and self._installed:
-            play_sound("moverse entre tarjetas.wav")
-            self._selected_idx = min(self._selected_idx + 1, len(self._installed) - 1)
-            self._populate()
+        elif buttonid == 3:
+            self._scan_apps()
+        elif buttonid == 11:
+            self._move(-1)
+        elif buttonid == 12:
+            self._move(1)
 
     def _joy_hat(self, window, stickid, hatid, value):
         if self.manager and self.manager.current != "import_apps":
             return
         _, y = value
-        if y > 0 and self._installed:
-            play_sound("moverse entre tarjetas.wav")
-            self._selected_idx = max(self._selected_idx - 1, 0)
-            self._populate()
-        elif y < 0 and self._installed:
-            play_sound("moverse entre tarjetas.wav")
-            self._selected_idx = min(self._selected_idx + 1, len(self._installed) - 1)
-            self._populate()
+        if y > 0:
+            self._move(-1)
+        elif y < 0:
+            self._move(1)
 
     def _go_back(self):
         play_sound("Enter & Back.wav")
+        self._pkg_input.focus = False
         if self.manager:
             self.manager.current = "home"
 

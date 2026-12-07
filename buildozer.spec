@@ -29,6 +29,9 @@ android.accept_sdk_license = True
 android.manifest.intent_filters = intent_filters.xml
 android.manifest.launch_mode = singleTask
 
+# <queries> para que Android 11+ deje ver las apps lanzables
+android.extra_manifest_xml = extra_manifest.xml
+
 p4a.branch = v2024.01.21
 
 [buildozer]
