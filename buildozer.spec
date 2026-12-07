@@ -11,6 +11,8 @@ source.exclude_patterns = *.pyc,*.zip
 
 # pyjnius y android: main.py los usa (apps instaladas, bateria, pantalla completa)
 requirements = python3,kivy==2.3.0,pyjnius,android,openssl,certifi
+android.gradle_dependencies = androidx.core:core:1.13.1
+android.add_resources = android/res/xml/filepaths.xml:xml/filepaths
 
 orientation = landscape-reverse
 fullscreen = 1

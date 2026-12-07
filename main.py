@@ -540,7 +540,12 @@ def _ssl_context():
 def _version_tuple(v):
     import re
     nums = re.findall(r"\d+", str(v or ""))
-    return tuple(int(n) for n in nums) or (0,)
+    version = [int(n) for n in nums] or [0]
+    # 1.2 and 1.2.0 are the same version; tuple comparison otherwise
+    # incorrectly considers the shorter version older.
+    while len(version) > 1 and version[-1] == 0:
+        version.pop()
+    return tuple(version)
 
 
 def check_github_update(current_version, repo_owner, repo_name, callback):
@@ -559,10 +564,19 @@ def check_github_update(current_version, repo_owner, repo_name, callback):
             latest_tag = raw_tag.lstrip("vV").strip()
 
             apk_url = ""
-            for asset in data.get("assets", []):
-                if str(asset.get("name", "")).lower().endswith(".apk"):
-                    apk_url = asset.get("browser_download_url") or ""
-                    break
+            apk_assets = [
+                asset for asset in data.get("assets", [])
+                if str(asset.get("name", "")).lower().endswith(".apk")
+                and int(asset.get("size") or 0) > 0
+            ]
+            if apk_assets:
+                asset = apk_assets[0]
+                candidate = str(asset.get("browser_download_url") or "")
+                # Only follow the release asset link provided by GitHub's API.
+                from urllib.parse import urlparse
+                parsed = urlparse(candidate)
+                if parsed.scheme == "https" and parsed.hostname == "github.com":
+                    apk_url = candidate
 
             has_update = bool(latest_tag) and _version_tuple(latest_tag) > _version_tuple(current_version)
             Clock.schedule_once(lambda dt: callback(has_update, latest_tag, apk_url), 0)
@@ -583,34 +597,71 @@ def check_github_update(current_version, repo_owner, repo_name, callback):
 
 def download_and_install_update(apk_url, on_progress_callback):
     def worker():
+        temp_path = None
         try:
             app = App.get_running_app()
             save_path = os.path.join(app.user_data_dir, "update.apk")
+            temp_path = save_path + ".part"
+
+            from urllib.parse import urlparse
+            parsed = urlparse(str(apk_url or ""))
+            if parsed.scheme != "https" or parsed.hostname != "github.com":
+                raise ValueError("El enlace de descarga no es un asset HTTPS de GitHub.")
 
             req = urllib.request.Request(apk_url, headers={"User-Agent": "NXDeck-App"})
-            with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp, open(save_path, "wb") as out:
+            with urllib.request.urlopen(req, timeout=60, context=_ssl_context()) as resp, open(temp_path, "wb") as out:
                 total = int(resp.headers.get("Content-Length") or 0)
+                if total > 512 * 1024 * 1024:
+                    raise ValueError("El APK supera el tamaño máximo permitido.")
                 done = 0
                 last_pct = -1
                 while True:
                     chunk = resp.read(64 * 1024)
                     if not chunk:
                         break
-                    out.write(chunk)
                     done += len(chunk)
+                    if done > 512 * 1024 * 1024:
+                        raise ValueError("El APK supera el tamaño máximo permitido.")
+                    out.write(chunk)
                     if total > 0:
                         pct = min(100, int(done * 100 / total))
                         if pct != last_pct:
                             last_pct = pct
                             Clock.schedule_once(lambda dt, p=pct: on_progress_callback(f"Descargando... {p}%"), 0)
 
-            Clock.schedule_once(lambda dt: on_progress_callback("Descarga completa. Abriendo instalador..."), 0)
-            if not _trigger_android_installer(save_path):
+            if total > 0 and done != total:
+                raise ValueError("La descarga quedó incompleta.")
+
+            import zipfile
+            if done == 0 or not zipfile.is_zipfile(temp_path):
+                raise ValueError("La descarga no parece un APK válido.")
+            with zipfile.ZipFile(temp_path) as apk:
+                if "AndroidManifest.xml" not in apk.namelist():
+                    raise ValueError("El archivo descargado no contiene un manifiesto Android.")
+            os.replace(temp_path, save_path)
+
+            if not IS_ANDROID:
                 _open_url_android(apk_url)
-                Clock.schedule_once(lambda dt: on_progress_callback("Abriendo la descarga en el navegador..."), 0)
+                Clock.schedule_once(lambda dt: on_progress_callback("APK descargado; la instalación OTA solo está disponible en Android."), 0)
+            else:
+                result = _trigger_android_installer(save_path)
+                if result == "permission":
+                    Clock.schedule_once(lambda dt: on_progress_callback("Permite a NXDeck instalar apps en Ajustes y vuelve a buscar la actualización."), 0)
+                elif result:
+                    Clock.schedule_once(lambda dt: on_progress_callback("Descarga completa. Confirma la instalación en Android."), 0)
+                else:
+                    _open_url_android(apk_url)
+                    Clock.schedule_once(lambda dt: on_progress_callback("No se pudo abrir el instalador; se abrió el enlace de GitHub."), 0)
         except Exception as e:
             print(f"Error en la actualización: {e}")
-            Clock.schedule_once(lambda dt: on_progress_callback("Error al descargar la actualización."), 0)
+            if temp_path:
+                try:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                except OSError:
+                    pass
+            msg = str(e)
+            Clock.schedule_once(lambda dt, m=msg: on_progress_callback(f"Error en la actualización: {m}"), 0)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -643,6 +694,16 @@ def _trigger_android_installer(apk_path):
 
         context = PythonActivity.mActivity
         file_obj = File(apk_path)
+
+        if BuildVersion.SDK_INT >= 26:
+            package_manager = context.getPackageManager()
+            if not package_manager.canRequestPackageInstalls():
+                Settings = autoclass("android.provider.Settings")
+                settings_intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                settings_intent.setData(Uri.parse("package:" + context.getPackageName()))
+                settings_intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(settings_intent)
+                return "permission"
 
         intent = Intent(Intent.ACTION_VIEW)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2255,7 +2316,14 @@ class SettingsScreen(Screen):
                     elif has_update:
                         self._toast_msg(f"¡Nueva versión v{new_version} disponible! Descargando...")
                         if apk_url:
-                            download_and_install_update(apk_url, lambda msg: self._toast_msg(msg))
+                            if IS_ANDROID:
+                                download_and_install_update(apk_url, lambda msg: self._toast_msg(msg))
+                            else:
+                                try:
+                                    webbrowser.open(apk_url)
+                                    self._toast_msg("Se abrió la descarga de GitHub en el navegador.")
+                                except Exception:
+                                    self._toast_msg("No se pudo abrir la descarga de GitHub.")
                         else:
                             self._toast_msg("No se encontró el archivo APK en la release.")
                     else:
