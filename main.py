@@ -503,7 +503,7 @@ def read_overlay_log():
             return "Sin registro todavía: el servicio nunca arrancó (revisá permisos / que el APK incluya el servicio)."
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             txt = f.read().strip()
-        return txt[-900:] or "El registro está vacío."
+        return txt[-1500:] or "El registro está vacío."
     except Exception as e:
         return f"No se pudo leer el registro: {e}"
 
@@ -2199,7 +2199,7 @@ class SettingsScreen(Screen):
             row_button("Permiso para controlar el brillo", lambda: request_write_settings())
 
             diag_lbl = Label(
-                text="", font_size=dp(11), color=TEXT_SUB, size_hint=(1, None), height=dp(150),
+                text="", font_size=dp(11), color=TEXT_SUB, size_hint=(1, None), height=dp(320),
                 halign="left", valign="top",
             )
             diag_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))

@@ -11,7 +11,7 @@ import time
 import datetime
 import traceback
 
-from jnius import autoclass, PythonJavaClass, java_method
+from jnius import autoclass, cast, PythonJavaClass, java_method
 
 PythonService = autoclass('org.kivy.android.PythonService')
 Context = autoclass('android.content.Context')
@@ -69,7 +69,29 @@ def log(msg, reset=False):
 
 
 def log_exc(where=""):
-    log("ERROR " + where + "\n" + traceback.format_exc())
+    import re
+    tb = re.sub(r'File "[^"]*/([^/"]+)"', r'File "\1"', traceback.format_exc())
+    log("ERROR " + where + "\n" + tb)
+
+
+JString = autoclass('java.lang.String')
+
+
+def cs(text):
+    """str -> CharSequence de Java (setText tiene varias sobrecargas y falla con str plano)."""
+    return cast('java.lang.CharSequence', JString(text))
+
+
+def set_text(view, text):
+    """setText con varios intentos: pyjnius a veces no resuelve la sobrecarga con str."""
+    last = None
+    for make in (lambda: cs(text), lambda: JString(text), lambda: text):
+        try:
+            view.setText(make())
+            return
+        except Exception as e:
+            last = e
+    raise last
 
 
 def argb(v):
@@ -192,7 +214,7 @@ class OverlayManager:
         size = self.dp(self.BTN_DP)
 
         btn = TextView(self.service)
-        btn.setText(u"\u2302")
+        set_text(btn, u"\u2302")
         btn.setTextSize(24.0)
         btn.setTextColor(argb(0xFFFFFFFF))
         btn.setGravity(Gravity.CENTER)
@@ -252,7 +274,7 @@ class OverlayManager:
 
     def _tv(self, text, size=14.0, bold=False, color=0xFFFFFFFF):
         t = TextView(self.service)
-        t.setText(text)
+        set_text(t, text)
         t.setTextSize(size)
         t.setTextColor(argb(color))
         if bold:
@@ -261,7 +283,7 @@ class OverlayManager:
 
     def _btn(self, text, fn, bg=0xFF2A2A38, fg=0xFFFFFFFF):
         b = Button(self.service)
-        b.setText(text)
+        set_text(b, text)
         b.setAllCaps(False)
         b.setTextColor(argb(fg))
         b.setBackground(self._rounded(bg, 10))
@@ -391,7 +413,7 @@ class OverlayManager:
     # ── datos del sistema ─────────────────────────────────────────────────
     def _set(self, lbl, text):
         if lbl is not None:
-            lbl.setText(text)
+            set_text(lbl, text)
 
     def update_stats(self):
         # hora
