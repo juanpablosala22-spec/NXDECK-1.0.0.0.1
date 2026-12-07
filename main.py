@@ -39,7 +39,9 @@ from kivy.utils import get_color_from_hex
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 
-IS_PC = platform.system() in ("Windows", "Darwin", "Linux")
+# En Android platform.system() devuelve "Linux", asi que hay que detectarlo aparte
+IS_ANDROID = ("ANDROID_ARGUMENT" in os.environ) or ("ANDROID_PRIVATE" in os.environ) or ("ANDROID_STORAGE" in os.environ)
+IS_PC = (not IS_ANDROID) and platform.system() in ("Windows", "Darwin", "Linux")
 
 if IS_PC:
     Window.fullscreen = "auto"
