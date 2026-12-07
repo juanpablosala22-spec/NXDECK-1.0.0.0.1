@@ -12,7 +12,7 @@ source.exclude_patterns = *.pyc,*.zip
 # pyjnius y android: main.py los usa (apps instaladas, bateria, pantalla completa)
 requirements = python3,kivy==2.3.0,pyjnius,android
 
-orientation = sensor
+orientation = all
 fullscreen = 1
 icon.filename = %(source.dir)s/assets/app_icon.png
 presplash.color = #EBEBEB
