@@ -2,7 +2,7 @@
 Nintendo Switch Qlaunch UI — Launcher Android / Multiplataforma
 Diseño fiel a Horizon OS (qlaunch):
 - Pantalla principal con tarjetas cuadradas 1:1, título flotante superior y borde pulsante cyan
-- Barra superior con Hora, Fecha (Calendario), Clima y Batería en tiempo real
+- Barra superior con Hora, Calendario, Clima y Batería actualizados y ordenados correctamente
 - Importación real de apps instaladas en Android + filtro/ocultar + fallback PC
 - Navegación completa por mando y táctil
 - Pantalla de Configuración y Prueba de Controles interactiva
@@ -44,16 +44,7 @@ from kivy.utils import get_color_from_hex
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 
-def _detect_android():
-    # platform.system() devuelve "Linux" tambien en Android, asi que no sirve
-    # para distinguir celular de PC (por eso las apps abrian paginas web).
-    if "ANDROID_ARGUMENT" in os.environ or "P4A_BOOTSTRAP" in os.environ:
-        return True
-    return "ANDROID_ROOT" in os.environ and "ANDROID_DATA" in os.environ
-
-
-IS_ANDROID = _detect_android()
-IS_PC = (not IS_ANDROID) and platform.system() in ("Windows", "Darwin", "Linux")
+IS_PC = platform.system() in ("Windows", "Darwin", "Linux")
 
 if IS_PC:
     Window.fullscreen = "auto"
@@ -217,7 +208,6 @@ def _android_package_texture(pkg_name):
 
 
 def get_battery_info():
-    """Obtiene el porcentaje real de batería en Android o simula en PC."""
     if IS_PC:
         return 85, True
     try:
@@ -244,10 +234,8 @@ def get_battery_info():
 
 
 def fetch_weather_data(callback):
-    """Consulta el clima en segundo plano para no congelar la UI."""
     def worker():
         try:
-            # Coordenadas por defecto (ej. San Juan / Argentina o genéricas). Se pueden ajustar.
             url = "https://api.open-meteo.com/v1/forecast?latitude=-31.5374&longitude=-68.5364&current_weather=true"
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
             with urllib.request.urlopen(req, timeout=4) as resp:
@@ -770,7 +758,7 @@ class DockIcon(ButtonBehavior, Widget):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# HOME SCREEN (QLAUNCH) CON HORA, CALENDARIO, CLIMA Y BATERÍA
+# HOME SCREEN (QLAUNCH) CON HORA, CALENDARIO, CLIMA Y BATERÍA TIEMPO REAL
 # ─────────────────────────────────────────────────────────────────────────────
 
 class HomeScreen(Screen):
@@ -928,21 +916,23 @@ class HomeScreen(Screen):
         if hasattr(self, "_avatar"):
             self._avatar.pos = (dp(28), H - TOP_H + dp(8))
             self._redraw_avatar()
+
+        # Posicionamiento ordenado de derecha a izquierda en la barra superior:
+        if hasattr(self, "_bat_w"):
+            self._bat_w.pos = (W - dp(50), H - TOP_H + dp(17))
+            self._redraw_bat()
+        if hasattr(self, "_wifi_w"):
+            self._wifi_w.pos = (W - dp(82), H - TOP_H + dp(16))
+            self._redraw_wifi()
         if hasattr(self, "_clk"):
             self._clk.pos = (W - dp(145), H - TOP_H + dp(14))
             self._clk.color = TEXT_MAIN
         if hasattr(self, "_date_lbl"):
-            self._date_lbl.pos = (W - dp(260), H - TOP_H + dp(14))
+            self._date_lbl.pos = (W - dp(265), H - TOP_H + dp(14))
             self._date_lbl.color = TEXT_SUB
         if hasattr(self, "_weather_lbl"):
-            self._weather_lbl.pos = (W - dp(380), H - TOP_H + dp(14))
+            self._weather_lbl.pos = (W - dp(365), H - TOP_H + dp(14))
             self._weather_lbl.color = TEXT_MAIN
-        if hasattr(self, "_wifi_w"):
-            self._wifi_w.pos = (W - dp(85), H - TOP_H + dp(16))
-            self._redraw_wifi()
-        if hasattr(self, "_bat_w"):
-            self._bat_w.pos = (W - dp(52), H - TOP_H + dp(17))
-            self._redraw_bat()
 
         tile_area_h = GameTile.SEL_SIZE + dp(36)
         scroll_y = FOOTER_H + DOCK_H + dp(14)
@@ -1037,57 +1027,58 @@ class HomeScreen(Screen):
         self._redraw_avatar()
         root.add_widget(self._avatar)
 
-        # Clima
         self._weather_lbl = Label(
             text="☀️ --°C",
             font_size=dp(14),
             bold=True,
             color=TEXT_MAIN,
-            pos=(W - dp(380), H - TOP_H + dp(14)),
-            size=(dp(100), dp(24)),
-            halign="right"
+            size_hint=(None, None),
+            size=(dp(95), dp(24)),
+            halign="right",
+            valign="middle"
         )
         self._weather_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._weather_lbl)
 
-        # Calendario (Fecha)
         self._date_lbl = Label(
             text="",
             font_size=dp(14),
             bold=True,
             color=TEXT_SUB,
-            pos=(W - dp(260), H - TOP_H + dp(14)),
-            size=(dp(100), dp(24)),
-            halign="right"
+            size_hint=(None, None),
+            size=(dp(110), dp(24)),
+            halign="right",
+            valign="middle"
         )
         self._date_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._date_lbl)
 
-        # Hora
         self._clk = Label(
             text="00:00",
             font_size=dp(18),
             bold=True,
             color=TEXT_MAIN,
-            pos=(W - dp(145), H - TOP_H + dp(14)),
+            size_hint=(None, None),
             size=(dp(64), dp(24)),
+            halign="center",
+            valign="middle"
         )
+        self._clk.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._clk)
 
-        # Wi-Fi & Batería
-        self._wifi_w = Widget(size_hint=(None, None), size=(dp(24), dp(20)),
-                              pos=(W - dp(85), H - TOP_H + dp(16)))
+        self._wifi_w = Widget(size_hint=(None, None), size=(dp(24), dp(20)))
         self._redraw_wifi()
 
-        self._bat_w = Widget(size_hint=(None, None), size=(dp(30), dp(18)),
-                             pos=(W - dp(52), H - TOP_H + dp(17)))
+        self._bat_w = Widget(size_hint=(None, None), size=(dp(30), dp(18)))
         self._redraw_bat()
 
         for w in [self._wifi_w, self._bat_w]:
             root.add_widget(w)
 
+        # Intervalos de tiempo real para Reloj, Batería y Clima
         Clock.schedule_interval(self._tick, 1)
-        # Actualizar clima cada 15 minutos
+        Clock.schedule_interval(lambda dt: self._redraw_bat(), 30)
+        
         fetch_weather_data(self._update_weather_text)
         Clock.schedule_interval(lambda dt: fetch_weather_data(self._update_weather_text), 900)
         self._tick(0)
@@ -1100,7 +1091,6 @@ class HomeScreen(Screen):
         now = datetime.datetime.now()
         self._clk.text = now.strftime("%H:%M")
         
-        # Formato de calendario / fecha (ej: Lun. 6 dic.)
         days = ["Lun.", "Mar.", "Mié.", "Jue.", "Vie.", "Sáb.", "Dom."]
         months = ["ene.", "feb.", "mar.", "abr.", "may.", "jun.", "jul.", "ago.", "sep.", "oct.", "nov.", "dic."]
         d_name = days[now.weekday()]
