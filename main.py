@@ -492,6 +492,22 @@ def stop_overlay():
         print(f"Error al detener el overlay: {e}")
 
 
+def read_overlay_log():
+    if IS_PC:
+        return "Solo disponible en Android."
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        path = str(PythonActivity.mActivity.getFilesDir().getAbsolutePath()) + "/overlay_log.txt"
+        if not os.path.exists(path):
+            return "Sin registro todavía: el servicio nunca arrancó (revisá permisos / que el APK incluya el servicio)."
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read().strip()
+        return txt[-900:] or "El registro está vacío."
+    except Exception as e:
+        return f"No se pudo leer el registro: {e}"
+
+
 def request_write_settings():
     """Permiso para que el menu flotante pueda cambiar el brillo."""
     if IS_PC:
@@ -2181,6 +2197,15 @@ class SettingsScreen(Screen):
             row_button("Activar Menú Flotante y Permisos", lambda: request_and_start_overlay(), accent=True)
             row_button("Detener Menú Flotante", lambda: stop_overlay())
             row_button("Permiso para controlar el brillo", lambda: request_write_settings())
+
+            diag_lbl = Label(
+                text="", font_size=dp(11), color=TEXT_SUB, size_hint=(1, None), height=dp(150),
+                halign="left", valign="top",
+            )
+            diag_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+            row_button("Ver diagnóstico del Menú Flotante",
+                       lambda: setattr(diag_lbl, "text", read_overlay_log()))
+            self._right.add_widget(diag_lbl)
             
             info_lbl = Label(
                 text="El menú flotante muestra hora, batería, temperatura, red y mando conectado, y permite subir o bajar volumen y brillo sin salir de tus juegos. Tocá el botón ⌂ para abrirlo y arrastralo para moverlo.",

@@ -37,6 +37,40 @@ InputDevice = autoclass('android.view.InputDevice')
 
 WRAP = -2  # ViewGroup.LayoutParams.WRAP_CONTENT
 
+# ── Log (logcat: tag NXDeckOverlay + archivo overlay_log.txt que lee la app) ──
+Log = autoclass('android.util.Log')
+LOG_TAG = "NXDeckOverlay"
+_LOG_PATH = None
+
+
+def _log_path():
+    global _LOG_PATH
+    if _LOG_PATH is None:
+        try:
+            _LOG_PATH = str(PythonService.mService.getFilesDir().getAbsolutePath()) + "/overlay_log.txt"
+        except Exception:
+            _LOG_PATH = ""
+    return _LOG_PATH
+
+
+def log(msg, reset=False):
+    try:
+        Log.i(LOG_TAG, str(msg))
+    except Exception:
+        pass
+    path = _log_path()
+    if not path:
+        return
+    try:
+        with open(path, "w" if reset else "a", encoding="utf-8") as f:
+            f.write(datetime.datetime.now().strftime("%H:%M:%S ") + str(msg) + "\n")
+    except Exception:
+        pass
+
+
+def log_exc(where=""):
+    log("ERROR " + where + "\n" + traceback.format_exc())
+
 
 def argb(v):
     """0xAARRGGBB -> int con signo (lo que espera Java)."""
@@ -49,7 +83,6 @@ _keep = set()  # evita que el recolector borre los proxies mientras Java los usa
 
 class PyRunnable(PythonJavaClass):
     __javainterfaces__ = ['java/lang/Runnable']
-    __javacontext__ = 'app'
 
     def __init__(self, fn):
         super().__init__()
@@ -61,14 +94,13 @@ class PyRunnable(PythonJavaClass):
         try:
             self.fn()
         except Exception:
-            traceback.print_exc()
+            log_exc()
         finally:
             _keep.discard(self)
 
 
 class OnClick(PythonJavaClass):
     __javainterfaces__ = ['android/view/View$OnClickListener']
-    __javacontext__ = 'app'
 
     def __init__(self, fn):
         super().__init__()
@@ -79,12 +111,11 @@ class OnClick(PythonJavaClass):
         try:
             self.fn()
         except Exception:
-            traceback.print_exc()
+            log_exc()
 
 
 class OnTouch(PythonJavaClass):
     __javainterfaces__ = ['android/view/View$OnTouchListener']
-    __javacontext__ = 'app'
 
     def __init__(self, fn):
         super().__init__()
@@ -95,7 +126,7 @@ class OnTouch(PythonJavaClass):
         try:
             return bool(self.fn(v, event))
         except Exception:
-            traceback.print_exc()
+            log_exc()
             return False
 
 
@@ -151,6 +182,7 @@ class OverlayManager:
 
     # ── arranque ──────────────────────────────────────────────────────────
     def start(self):
+        log("OverlayManager listo (densidad %.2f), publicando boton" % self.density)
         self.post(self.show_floating_button)
 
     # ── boton flotante (arrastrable) ──────────────────────────────────────
@@ -209,6 +241,7 @@ class OverlayManager:
         self.floating_btn = btn
         self.btn_params = params
         self.wm.addView(btn, params)
+        log("Boton flotante agregado en (%d, %d)" % (params.x, params.y))
 
     # ── menu ──────────────────────────────────────────────────────────────
     def toggle_menu(self):
@@ -318,6 +351,7 @@ class OverlayManager:
         self.menu_params = params
         self._place_menu(add_view=True)
         self.menu_visible = True
+        log("Menu mostrado")
         self.update_stats()
         self.post(self._tick, 1000)
 
@@ -343,7 +377,7 @@ class OverlayManager:
             try:
                 self.wm.removeView(self.menu_layout)
             except Exception:
-                traceback.print_exc()
+                log_exc()
             self.menu_layout = None
         self.lbl_time = self.lbl_bat = self.lbl_temp = None
         self.lbl_net = self.lbl_pad = self.lbl_vol = self.lbl_bri = None
@@ -442,7 +476,7 @@ class OverlayManager:
             new = max(0, min(mx, cur + direction))
             am.setStreamVolume(AudioManager.STREAM_MUSIC, new, 0)
         except Exception:
-            traceback.print_exc()
+            log_exc()
         self.update_stats()
 
     # ── brillo ────────────────────────────────────────────────────────────
@@ -462,7 +496,7 @@ class OverlayManager:
             SettingsSystem.putInt(res, SettingsSystem.SCREEN_BRIGHTNESS_MODE, 0)  # manual
             SettingsSystem.putInt(res, SettingsSystem.SCREEN_BRIGHTNESS, new)
         except Exception:
-            traceback.print_exc()
+            log_exc()
         self.update_stats()
 
     def _open_write_settings(self):
@@ -473,7 +507,7 @@ class OverlayManager:
             self.hide_menu()
             self.service.startActivity(i)
         except Exception:
-            traceback.print_exc()
+            log_exc()
 
     # ── acciones ──────────────────────────────────────────────────────────
     def return_to_launcher(self):
@@ -485,7 +519,7 @@ class OverlayManager:
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                 self.service.startActivity(intent)
         except Exception:
-            traceback.print_exc()
+            log_exc()
 
     def stop_service(self):
         self.alive = False
@@ -494,20 +528,23 @@ class OverlayManager:
             try:
                 self.wm.removeView(self.floating_btn)
             except Exception:
-                traceback.print_exc()
+                log_exc()
             self.floating_btn = None
         try:
             self.service.stopSelf()
         except Exception:
-            traceback.print_exc()
+            log_exc()
 
 
-if __name__ == '__main__':
-    overlay = None
-    try:
-        overlay = OverlayManager()
-        overlay.start()
-    except Exception:
-        traceback.print_exc()
-    while overlay is not None and overlay.alive:
-        time.sleep(0.5)
+# p4a puede ejecutar el servicio con un __name__ distinto de '__main__': se arranca siempre.
+overlay = None
+try:
+    log("Servicio overlay iniciando (SDK %s)" % BuildVersion.SDK_INT, reset=True)
+    overlay = OverlayManager()
+    overlay.start()
+except Exception:
+    log_exc("arranque")
+
+while overlay is not None and overlay.alive:
+    time.sleep(0.5)
+log("Servicio overlay terminado")
