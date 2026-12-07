@@ -65,6 +65,8 @@ _ICON_TEX_CACHE = {}
 _ANDROID_PKG_TEX_CACHE = {}
 
 CURRENT_VERSION = "0.5.0"  # el workflow la reemplaza con el tag al publicar (vX.Y.Z)
+# Texto que se muestra en Ajustes > Acerca de. Cambialo en cada version.
+WHATS_NEW = "Novedades: prueba de actualización OTA. Si ves este texto, la actualización funcionó."
 GITHUB_OWNER = "juanpablosala22-spec"
 GITHUB_REPO = "NXDECK-1.0.0.0.1"
 
@@ -2436,8 +2438,8 @@ class SettingsScreen(Screen):
         elif cat == "acerca":
             header("Acerca de NXDeck y Actualizaciones")
             desc = Label(
-                text=f"NXDeck v{CURRENT_VERSION}\nLauncher estilo consola desarrollado con Kivy y Python.\n\nComprueba si hay nuevas versiones publicadas en GitHub.",
-                font_size=dp(14), color=TEXT_MAIN, size_hint=(1, None), height=dp(110), halign="left", valign="top"
+                text=f"NXDeck v{CURRENT_VERSION}\nLauncher estilo consola desarrollado con Kivy y Python.\n\n{WHATS_NEW}\n\nComprueba si hay nuevas versiones publicadas en GitHub.",
+                font_size=dp(14), color=TEXT_MAIN, size_hint=(1, None), height=dp(190), halign="left", valign="top"
             )
             desc.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             self._right.add_widget(desc)
