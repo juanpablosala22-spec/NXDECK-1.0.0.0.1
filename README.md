@@ -157,6 +157,4 @@ En PC el launcher arranca en modo escritorio; las funciones propias de Android (
 
 NXDeck es un proyecto personal y de hobby. No está afiliado, asociado ni respaldado por ninguna empresa de consolas o videojuegos; todos los nombres y marcas pertenecen a sus respectivos dueños. No incluye ni distribuye juegos, ROMs ni BIOS.
 
-## 📄 Licencia
 
-Pendiente de definir. Si querés que otras personas puedan usar o modificar el código, agregá un archivo `LICENSE` (por ejemplo MIT).
