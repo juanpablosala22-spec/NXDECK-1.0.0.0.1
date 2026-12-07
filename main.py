@@ -610,9 +610,21 @@ def download_and_install_update(apk_url, on_progress_callback):
                             Clock.schedule_once(lambda dt, p=pct: on_progress_callback(f"Descargando... {p}%"), 0)
 
             Clock.schedule_once(lambda dt: on_progress_callback("Descarga completa. Abriendo instalador..."), 0)
-            if not _trigger_android_installer(save_path):
+
+            def report(msg):
+                Clock.schedule_once(lambda dt: on_progress_callback(msg), 0)
+
+            ok = False
+            try:
+                ok = install_apk_session(save_path, report)
+            except Exception as e:
+                print(f"Instalación por sesión falló: {e}")
+                report(f"Instalador: {str(e)[:100]}")
+            if not ok:
+                ok = _trigger_android_installer(save_path)
+            if not ok:
                 _open_url_android(apk_url)
-                Clock.schedule_once(lambda dt: on_progress_callback("Abriendo la descarga en el navegador..."), 0)
+                report("Abriendo la descarga en el navegador...")
         except Exception as e:
             print(f"Error en la actualización: {e}")
             Clock.schedule_once(lambda dt: on_progress_callback("Error al descargar la actualización."), 0)
@@ -631,6 +643,105 @@ def _open_url_android(url):
         PythonActivity.mActivity.startActivity(intent)
     except Exception as e:
         print(f"No se pudo abrir el navegador: {e}")
+
+
+_INSTALL_ACTION = "org.nxdeck.INSTALL_RESULT"
+_install_receiver = {"br": None, "cb": None}
+
+
+def install_apk_session(apk_path, report):
+    """Instala el APK con PackageInstaller (no necesita FileProvider).
+    report(msg) informa el resultado real (incluye el motivo si Android lo rechaza).
+    Devuelve True si la sesion quedo enviada o si se pidio un permiso al usuario."""
+    if IS_PC:
+        return True
+    from jnius import autoclass, cast
+    from android.broadcast import BroadcastReceiver
+
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    Intent = autoclass("android.content.Intent")
+    PendingIntent = autoclass("android.app.PendingIntent")
+    SessionParams = autoclass("android.content.pm.PackageInstaller$SessionParams")
+    BuildVersion = autoclass("android.os.Build$VERSION")
+
+    ctx = PythonActivity.mActivity
+    pm = ctx.getPackageManager()
+
+    # Android 8+: el usuario tiene que permitir "instalar apps desconocidas" para NXDeck
+    if BuildVersion.SDK_INT >= 26 and not pm.canRequestPackageInstalls():
+        Settings = autoclass("android.provider.Settings")
+        Uri = autoclass("android.net.Uri")
+        i = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.getPackageName()))
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(i)
+        report("Permití 'instalar apps desconocidas' para NXDeck y volvé a buscar actualizaciones.")
+        return True
+
+    _install_receiver["cb"] = report  # el receptor siempre usa el ultimo report
+
+    def on_result(context, intent):
+        try:
+            status = intent.getIntExtra("android.content.pm.extra.STATUS", -999)
+            msg = str(intent.getStringExtra("android.content.pm.extra.STATUS_MESSAGE") or "")
+            cb = _install_receiver["cb"] or (lambda m: None)
+            if status == -1:  # STATUS_PENDING_USER_ACTION: Android pide confirmar
+                confirm = cast("android.content.Intent", intent.getParcelableExtra("android.intent.extra.INTENT"))
+                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(confirm)
+            elif status == 0:
+                cb("Actualización instalada.")
+            else:
+                cb(f"No se pudo instalar (código {status}): {msg[:140]}")
+        except Exception as e:
+            print(f"Error en el resultado de instalación: {e}")
+
+    if _install_receiver["br"] is None:
+        br = BroadcastReceiver(on_result, actions=[_INSTALL_ACTION])
+        br.start()
+        _install_receiver["br"] = br
+
+    installer = pm.getPackageInstaller()
+    params = SessionParams(SessionParams.MODE_FULL_INSTALL)
+    sid = installer.createSession(params)
+    session = installer.openSession(sid)
+    try:
+        size = os.path.getsize(apk_path)
+        out = session.openWrite("nxdeck_update", 0, size)
+        with open(apk_path, "rb") as f:
+            while True:
+                chunk = f.read(64 * 1024)
+                if not chunk:
+                    break
+                try:
+                    out.write(chunk, 0, len(chunk))
+                except Exception:
+                    signed = [b - 256 if b > 127 else b for b in chunk]  # por si esta version de pyjnius no acepta bytes
+                    out.write(signed, 0, len(signed))
+        session.fsync(out)
+        out.close()
+
+        try:
+            flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE
+        except Exception:
+            flags = PendingIntent.FLAG_UPDATE_CURRENT
+            if BuildVersion.SDK_INT >= 31:
+                flags |= 0x02000000
+        result_intent = Intent(_INSTALL_ACTION)
+        result_intent.setPackage(ctx.getPackageName())
+        pending = PendingIntent.getBroadcast(ctx, sid, result_intent, flags)
+        session.commit(pending.getIntentSender())
+    except Exception:
+        try:
+            session.abandon()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+    return True
 
 
 def _trigger_android_installer(apk_path):
