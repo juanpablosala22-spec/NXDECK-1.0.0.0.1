@@ -1,11 +1,6 @@
 """
 Nintendo Switch Qlaunch UI — Launcher Android / Multiplataforma
-Diseño fiel a Horizon OS (qlaunch):
-- Pantalla principal con tarjetas cuadradas 1:1, título flotante superior y borde pulsante cyan
-- Barra superior con Hora, Calendario, Clima y Batería actualizados y ordenados correctamente
-- Importación real de apps instaladas en Android + filtro/ocultar + fallback PC
-- Navegación completa por mando y táctil
-- Pantalla de Configuración y Prueba de Controles interactiva
+Código completo e integrado en un solo archivo principal (main.py).
 """
 
 import datetime
@@ -55,6 +50,8 @@ ICON_DIR = os.path.join(APP_DIR, "assets", "icons")
 _ICON_TEX_CACHE = {}
 _ANDROID_PKG_TEX_CACHE = {}
 
+CURRENT_VERSION = "0.1.0"
+
 
 def _get_app_config():
     try:
@@ -97,7 +94,7 @@ def is_pc_mode():
     return IS_PC
 
 
-# ── Paleta Qlaunch Horizon OS (Basic White / Basic Black) ─────────────────────
+# ── Paleta Qlaunch Horizon OS ────────────────────────────────────────────────
 BG          = get_color_from_hex("#ebebeb")
 SURFACE     = get_color_from_hex("#ffffff")
 CARD_BG     = get_color_from_hex("#ffffff")
@@ -147,7 +144,7 @@ def apply_theme_from_config():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# TEXTURAS Y UTILIDADES NATIVAS (ANDROID + CLIMA)
+# UTILIDADES NATIVAS (ANDROID + CLIMA + ACTUALIZACIONES OTA)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _icon_texture(name):
@@ -307,8 +304,111 @@ def get_installed_android_apps():
     return apps
 
 
+def request_and_start_overlay():
+    if IS_PC:
+        print("El menú flotante overlay solo funciona en Android.")
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass('org.kivy.android.PythonActivity')
+        Settings = autoclass('android.provider.Settings')
+        Uri = autoclass('android.net.Uri')
+        Intent = autoclass('android.content.Intent')
+        
+        context = PythonActivity.mActivity
+        
+        if not Settings.canDrawOverlays(context):
+            intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + context.getPackageName()))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        else:
+            ServiceOverlay = autoclass('org.nxdeck.nxdeck.ServiceOverlay')
+            ServiceOverlay.start(context, "")
+    except Exception as e:
+        print(f"Error al iniciar el overlay: {e}")
+
+
+def check_github_update(current_version, repo_owner, repo_name, callback):
+    def worker():
+        try:
+            url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/releases/latest"
+            req = urllib.request.Request(url, headers={'User-Agent': 'NXDeck-App'})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                data = json.loads(response.read().decode())
+                latest_tag = data.get("tag_name", "").strip("v").strip()
+                
+                apk_url = ""
+                for asset in data.get("assets", []):
+                    if asset.get("name", "").endswith(".apk"):
+                        apk_url = asset.get("browser_download_url")
+                        break
+                
+                has_update = latest_tag and latest_tag != current_version
+                Clock.schedule_once(lambda dt: callback(has_update, latest_tag, apk_url), 0)
+        except Exception as e:
+            print(f"Error al comprobar actualizaciones: {e}")
+            Clock.schedule_once(lambda dt: callback(False, "", ""), 0)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def download_and_install_update(apk_url, on_progress_callback):
+    def worker():
+        try:
+            app = App.get_running_app()
+            save_path = os.path.join(app.user_data_dir, "update.apk")
+            
+            def reporthook(blocknum, blocksize, totalsize):
+                if totalsize > 0:
+                    percent = min(100, int(blocknum * blocksize * 100 / totalsize))
+                    Clock.schedule_once(lambda dt: on_progress_callback(f"Descargando... {percent}%"), 0)
+
+            urllib.request.urlretrieve(apk_url, save_path, reporthook)
+            Clock.schedule_once(lambda dt: on_progress_callback("Descarga completa. Abriendo instalador..."), 0)
+            _trigger_android_installer(save_path)
+        except Exception as e:
+            print(f"Error en la actualización: {e}")
+            Clock.schedule_once(lambda dt: on_progress_callback("Error al descargar la actualización."), 0)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _trigger_android_installer(apk_path):
+    if IS_PC:
+        print("La instalación automática de APKs solo funciona en Android.")
+        return
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        File = autoclass("java.io.File")
+        BuildVersion = autoclass("android.os.Build$VERSION")
+        FileProvider = autoclass("androidx.core.content.FileProvider")
+
+        context = PythonActivity.mActivity
+        file_obj = File(apk_path)
+
+        intent = Intent(Intent.ACTION_VIEW)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        if BuildVersion.SDK_INT >= 24:
+            authority = context.getPackageName() + ".fileprovider"
+            uri = FileProvider.getUriForFile(context, authority, file_obj)
+            intent.setDataAndType(uri, "application/vnd.android.package-archive")
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        else:
+            uri = Uri.fromFile(file_obj)
+            intent.setDataAndType(uri, "application/vnd.android.package-archive")
+
+        context.startActivity(intent)
+    except Exception as e:
+        print(f"No se pudo abrir el instalador de Android: {e}")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# LANZADOR DE APLICACIONES
+# LANZADOR DE APLICACIONES PC / ANDROID
 # ─────────────────────────────────────────────────────────────────────────────
 
 PC_APPS = {
@@ -615,7 +715,7 @@ def draw_icon_on(canvas, name, cx, cy, size, light=False, pkg=None):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DATOS BASE DE APPS Y DOCK
+# DATOS BASE
 # ─────────────────────────────────────────────────────────────────────────────
 
 DEFAULT_GAMES = []
@@ -632,7 +732,7 @@ DOCK = [
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# COMPONENTES UI (GAME TILE Y DOCK ICON)
+# COMPONENTES UI PRINCIPALES (GameTile & DockIcon)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class GameTile(ButtonBehavior, Widget):
@@ -758,7 +858,7 @@ class DockIcon(ButtonBehavior, Widget):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# HOME SCREEN (QLAUNCH) CON HORA, CALENDARIO, CLIMA Y BATERÍA TIEMPO REAL
+# HOME SCREEN (Pantalla Principal)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class HomeScreen(Screen):
@@ -917,7 +1017,6 @@ class HomeScreen(Screen):
             self._avatar.pos = (dp(28), H - TOP_H + dp(8))
             self._redraw_avatar()
 
-        # Posicionamiento ordenado de derecha a izquierda en la barra superior:
         if hasattr(self, "_bat_w"):
             self._bat_w.pos = (W - dp(50), H - TOP_H + dp(17))
             self._redraw_bat()
@@ -1075,7 +1174,6 @@ class HomeScreen(Screen):
         for w in [self._wifi_w, self._bat_w]:
             root.add_widget(w)
 
-        # Intervalos de tiempo real para Reloj, Batería y Clima
         Clock.schedule_interval(self._tick, 1)
         Clock.schedule_interval(lambda dt: self._redraw_bat(), 30)
         
@@ -1316,7 +1414,7 @@ class HomeScreen(Screen):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# OTRAS PANTALLAS (IMPORT APPS, SETTINGS, BOOT, CONTROLLER TEST)
+# PANTALLA DE IMPORTAR APPS
 # ─────────────────────────────────────────────────────────────────────────────
 
 class ImportAppsScreen(Screen):
@@ -1517,12 +1615,19 @@ class ImportAppsScreen(Screen):
             self.manager.current = "home"
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# PANTALLA DE AJUSTES REMASTERIZADA (SettingsScreen)
+# ─────────────────────────────────────────────────────────────────────────────
+
 class SettingsScreen(Screen):
     CATEGORIES = [
-        ("internet",  "Internet"),
-        ("bluetooth", "Bluetooth"),
-        ("pantalla",  "Pantalla y Tema"),
-        ("sistema",   "Sistema y Modo"),
+        ("internet",   "Internet y Conectividad"),
+        ("bluetooth",  "Mandos y Bluetooth"),
+        ("pantalla",   "Pantalla y Tema"),
+        ("audio",      "Sonido y Volumen"),
+        ("overlay",    "Menú Flotante (Overlay)"),
+        ("sistema",    "Sistema y Rendimiento"),
+        ("acerca",     "Acerca de NXDeck"),
     ]
 
     def __init__(self, **kwargs):
@@ -1548,7 +1653,7 @@ class SettingsScreen(Screen):
 
         TOP_H = dp(56)
         self._title = Label(
-            text="Configuración de la consola",
+            text="Configuración de la Consola",
             font_size=dp(19),
             bold=True,
             color=TEXT_MAIN,
@@ -1582,25 +1687,32 @@ class SettingsScreen(Screen):
         )
         root.add_widget(self._body)
 
-        self._left = BoxLayout(orientation="vertical", spacing=dp(8), size_hint=(None, 1), width=dp(260))
-        self._body.add_widget(self._left)
+        self._left_scroll = ScrollView(size_hint=(None, 1), width=dp(270), bar_width=0)
+        self._left = BoxLayout(orientation="vertical", spacing=dp(8), size_hint_y=None)
+        self._left.bind(minimum_height=self._left.setter("height"))
+        self._left_scroll.add_widget(self._left)
+        self._body.add_widget(self._left_scroll)
 
-        self._right = BoxLayout(orientation="vertical", spacing=dp(12), padding=[dp(22), dp(20), dp(22), dp(20)])
+        self._right_scroll = ScrollView(size_hint=(1, 1), bar_width=dp(4))
+        self._right = BoxLayout(orientation="vertical", spacing=dp(12), padding=[dp(22), dp(20), dp(22), dp(20)], size_hint_y=None)
+        self._right.bind(minimum_height=self._right.setter("height"))
+        self._right_scroll.add_widget(self._right)
+
         with self._right.canvas.before:
             self._right_col = Color(*SURFACE)
             self._right_bg = RoundedRectangle(pos=self._right.pos, size=self._right.size, radius=[dp(10)])
         self._right.bind(pos=lambda *a: setattr(self._right_bg, "pos", self._right.pos),
                          size=lambda *a: setattr(self._right_bg, "size", self._right.size))
-        self._body.add_widget(self._right)
+        self._body.add_widget(self._right_scroll)
 
         for idx, (_, label) in enumerate(self.CATEGORIES):
             b = Button(
                 text=label,
                 size_hint=(1, None),
-                height=dp(48),
+                height=dp(46),
                 background_normal="",
                 bold=True,
-                font_size=dp(15),
+                font_size=dp(14),
             )
             b.bind(on_release=lambda btn, i=idx: self._select_cat_idx(i))
             self._left.add_widget(b)
@@ -1663,7 +1775,7 @@ class SettingsScreen(Screen):
 
         def header(text):
             lbl = Label(text=text, font_size=dp(18), bold=True, color=TEXT_MAIN,
-                        size_hint=(1, None), height=dp(32), halign="left", valign="middle")
+                        size_hint=(1, None), height=dp(36), halign="left", valign="middle")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             self._right.add_widget(lbl)
 
@@ -1682,7 +1794,7 @@ class SettingsScreen(Screen):
             return b
 
         def row_toggle(text, value, on_change):
-            row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(42), spacing=dp(10))
+            row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(44), spacing=dp(10))
             lbl = Label(text=text, font_size=dp(15), color=TEXT_MAIN, size_hint=(1, 1), halign="left", valign="middle")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             row.add_widget(lbl)
@@ -1704,40 +1816,55 @@ class SettingsScreen(Screen):
         cfg = _get_app_config()
 
         if cat == "internet":
-            header("Configuración de Internet")
+            header("Configuración de Red e Internet")
             row_button("Abrir ajustes Wi-Fi del dispositivo", lambda: self._open_system("wifi"), accent=True)
-            row_button("Abrir ajustes de red", lambda: self._open_system("network"))
+            row_button("Abrir ajustes de red generales", lambda: self._open_system("network"))
 
         elif cat == "bluetooth":
-            header("Mandos y sensores / Bluetooth")
-            row_button("Abrir ajustes Bluetooth del dispositivo", lambda: self._open_system("bluetooth"), accent=True)
-            row_button("Probar botones y sticks del mando", lambda: launch({"action": "controller_test"}))
+            header("Mandos y Periféricos Bluetooth")
+            row_button("Abrir ajustes Bluetooth (Emparejar Mandos)", lambda: self._open_system("bluetooth"), accent=True)
+            row_button("Probar botones y sticks del mando (Tester)", lambda: launch({"action": "controller_test"}))
 
         elif cat == "pantalla":
-            header("Temas y Pantalla")
-            row_toggle("Tema Básico Negro (Modo Oscuro)", cfg.get("dark_mode", False), self._set_launcher_dark)
-            row_toggle("Efectos de sonido", cfg.get("sound_enabled", True), self._set_sound_enabled)
-
+            header("Pantalla, Brillo y Temas")
+            row_toggle("Tema Oscuro (Estilo Horizon Black)", cfg.get("dark_mode", False), self._set_launcher_dark)
+            
             def _br(v):
                 app = App.get_running_app()
                 if app:
                     app.config_data["brightness"] = float(v)
                     app.set_system_brightness(v)
 
-            row_slider("Brillo de pantalla", float(cfg.get("brightness", 0.80)), _br)
-            row_button("Abrir ajustes de pantalla del sistema", lambda: self._open_system("display"))
+            row_slider("Brillo del Sistema", float(cfg.get("brightness", 0.80)), _br)
+            row_button("Abrir ajustes de pantalla nativos", lambda: self._open_system("display"))
+
+        elif cat == "audio":
+            header("Sonido y Volumen")
+            row_toggle("Efectos de sonido de interfaz", cfg.get("sound_enabled", True), self._set_sound_enabled)
+            row_button("Abrir ajustes de volumen del sistema", lambda: self._open_system("sound") if hasattr(self, "_open_system") else self._toast_msg("No disponible"))
+
+        elif cat == "overlay":
+            header("Menú Flotante sobre Juegos (Overlay)")
+            row_button("Activar Menú Flotante y Permisos", lambda: request_and_start_overlay(), accent=True)
+            
+            info_lbl = Label(
+                text="El menú flotante te permite ver la hora, batería, temperatura y controlar el brillo o volumen sin salir de tus juegos o emuladores favoritos.",
+                font_size=dp(13), color=TEXT_SUB, size_hint=(1, None), height=dp(60), halign="left", valign="top"
+            )
+            info_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+            self._right.add_widget(info_lbl)
 
         elif cat == "sistema":
-            header("Consola y Plataforma")
+            header("Sistema y Plataforma")
             row_button("Escanear e importar apps instaladas", lambda: launch({"action": "import_apps"}), accent=True)
 
-            lbl = Label(text="Plataforma de lanzamiento:", font_size=dp(14), color=TEXT_SUB,
+            lbl = Label(text="Modo de ejecución del Launcher:", font_size=dp(14), color=TEXT_SUB,
                         size_hint=(1, None), height=dp(24), halign="left")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             self._right.add_widget(lbl)
 
             row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(44), spacing=dp(10))
-            for m_key, m_lbl in [("auto", "Automático"), ("pc", "Modo PC"), ("android", "Modo Android (APK)")]:
+            for m_key, m_lbl in [("auto", "Auto"), ("pc", "PC"), ("android", "Android")]:
                 active = (cfg.get("force_mode") or "auto").lower() == m_key
                 btn = Button(
                     text=m_lbl,
@@ -1749,13 +1876,38 @@ class SettingsScreen(Screen):
                 btn.bind(on_release=lambda *a, mk=m_key: self._set_mode(mk))
                 row.add_widget(btn)
             self._right.add_widget(row)
-            row_button("Guardar configuración", lambda: self._save(), accent=True)
+            row_button("Guardar configuración actual", lambda: self._save())
+
+        elif cat == "acerca":
+            header("Acerca de NXDeck y Actualizaciones")
+            desc = Label(
+                text=f"NXDeck v{CURRENT_VERSION}\nLauncher estilo consola desarrollado con Kivy y Python.\n\nComprueba si hay nuevas versiones publicadas en GitHub.",
+                font_size=dp(14), color=TEXT_MAIN, size_hint=(1, None), height=dp(100), halign="left", valign="top"
+            )
+            desc.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+            self._right.add_widget(desc)
+
+            def check_updates_action():
+                self._toast_msg("Buscando actualizaciones...")
+                def cb(has_update, new_version, apk_url):
+                    if has_update:
+                        self._toast_msg(f"¡Nueva versión v{new_version} disponible! Descargando...")
+                        if apk_url:
+                            download_and_install_update(apk_url, lambda msg: self._toast_msg(msg))
+                        else:
+                            self._toast_msg("No se encontró el archivo APK en la release.")
+                    else:
+                        self._toast_msg("Tu launcher está actualizado.")
+                
+                check_github_update(CURRENT_VERSION, "tu-usuario", "nxdeck", cb)
+
+            row_button("Buscar actualizaciones (OTA)", check_updates_action, accent=True)
 
     def _open_system(self, kind):
         app = App.get_running_app()
         if not app or not app.open_system_settings(kind):
             play_sound("Error.wav")
-            self._toast_msg("Acceso directo no disponible en este sistema.")
+            self._toast_msg("Acceso directo no disponible en este dispositivo.")
 
     def _set_sound_enabled(self, v):
         play_sound("Enter & Back.wav")
@@ -1791,7 +1943,7 @@ class SettingsScreen(Screen):
         app = App.get_running_app()
         if app:
             app.save_config()
-            self._toast_msg("Configuración guardada.")
+            self._toast_msg("Configuración guardada correctamente.")
 
     def _key(self, window, key, scancode, codepoint, modifier):
         if self.manager and self.manager.current != "settings":
@@ -1830,6 +1982,10 @@ class SettingsScreen(Screen):
         if self.manager:
             self.manager.current = "home"
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PANTALLA DE BOOT (Animación de Inicio)
+# ─────────────────────────────────────────────────────────────────────────────
 
 class BootScreen(Screen):
     def __init__(self, **kwargs):
@@ -1884,6 +2040,10 @@ class ButtonBehaviorLabel(ButtonBehavior, Label):
     pass
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# PANTALLA DE PRUEBA DE MANDOS REMASTERIZADA (ControllerTestScreen)
+# ─────────────────────────────────────────────────────────────────────────────
+
 class ControllerTestScreen(Screen):
     KEYMAP = {
         273: "up",    274: "down",  275: "right", 276: "left",
@@ -1899,39 +2059,31 @@ class ControllerTestScreen(Screen):
         1073741945: "l3",   1073741946: "r3",
     }
 
-    BUTTONS = {
-        "a":      {"cx": 0.780, "cy": 0.48, "r": 0.038, "label": "A", "active": (0.90,0.10,0.15,1), "idle": (0.25,0.25,0.30,1)},
-        "b":      {"cx": 0.740, "cy": 0.58, "r": 0.038, "label": "B", "active": (0.95,0.60,0.05,1), "idle": (0.25,0.25,0.30,1)},
-        "x":      {"cx": 0.740, "cy": 0.38, "r": 0.038, "label": "X", "active": (0.05,0.55,0.95,1), "idle": (0.25,0.25,0.30,1)},
-        "y":      {"cx": 0.700, "cy": 0.48, "r": 0.038, "label": "Y", "active": (0.10,0.80,0.25,1), "idle": (0.25,0.25,0.30,1)},
-        "up":     {"cx": 0.255, "cy": 0.36, "r": 0.028, "label": "▲", "active": (0.20,0.70,1.0,1), "idle": (0.25,0.25,0.30,1)},
-        "down":   {"cx": 0.255, "cy": 0.56, "r": 0.028, "label": "▼", "active": (0.20,0.70,1.0,1), "idle": (0.25,0.25,0.30,1)},
-        "left":   {"cx": 0.215, "cy": 0.46, "r": 0.028, "label": "◀", "active": (0.20,0.70,1.0,1), "idle": (0.25,0.25,0.30,1)},
-        "right":  {"cx": 0.295, "cy": 0.46, "r": 0.028, "label": "▶", "active": (0.20,0.70,1.0,1), "idle": (0.25,0.25,0.30,1)},
-        "lb":     {"cx": 0.200, "cy": 0.22, "r": 0.030, "label": "L",  "active": (0.90,0.10,0.15,1), "idle": (0.25,0.25,0.30,1)},
-        "rb":     {"cx": 0.800, "cy": 0.22, "r": 0.030, "label": "R",  "active": (0.05,0.55,0.95,1), "idle": (0.25,0.25,0.30,1)},
-        "lt":     {"cx": 0.155, "cy": 0.12, "r": 0.030, "label": "ZL", "active": (0.90,0.10,0.15,1), "idle": (0.20,0.20,0.25,1)},
-        "rt":     {"cx": 0.845, "cy": 0.12, "r": 0.030, "label": "ZR", "active": (0.05,0.55,0.95,1), "idle": (0.20,0.20,0.25,1)},
-        "select": {"cx": 0.440, "cy": 0.42, "r": 0.022, "label": "–",  "active": (0.80,0.80,0.85,1), "idle": (0.25,0.25,0.30,1)},
-        "start":  {"cx": 0.560, "cy": 0.42, "r": 0.022, "label": "+",  "active": (0.80,0.80,0.85,1), "idle": (0.25,0.25,0.30,1)},
-        "l3":     {"cx": 0.310, "cy": 0.60, "r": 0.030, "label": "L3", "active": (0.80,0.80,0.85,1), "idle": (0.18,0.18,0.22,1)},
-        "r3":     {"cx": 0.620, "cy": 0.60, "r": 0.030, "label": "R3", "active": (0.80,0.80,0.85,1), "idle": (0.18,0.18,0.22,1)},
+    _JOY_BTN = {
+        0: "a", 1: "b", 2: "x", 3: "y",
+        4: "lb", 5: "rb", 6: "lt", 7: "rt",
+        8: "select", 9: "start",
+        10: "l3", 11: "r3",
+        12: "up", 13: "down", 14: "left", 15: "right",
     }
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._pressed = set()
-        self._btn_widgets = {}
-        self._last_pressed = ""
+        self._btn_labels = {}
+        self._last_pressed = "Ninguno"
         self._ls = [0.0, 0.0]
         self._rs = [0.0, 0.0]
         self._build()
+
         Window.bind(on_key_down=self._kdown, on_key_up=self._kup)
         try:
-            Window.bind(on_joy_button_down=self._joy_down,
-                        on_joy_button_up=self._joy_up,
-                        on_joy_hat=self._joy_hat,
-                        on_joy_axis=self._joy_axis)
+            Window.bind(
+                on_joy_button_down=self._joy_down,
+                on_joy_button_up=self._joy_up,
+                on_joy_hat=self._joy_hat,
+                on_joy_axis=self._joy_axis,
+            )
         except Exception:
             pass
 
@@ -1940,7 +2092,8 @@ class ControllerTestScreen(Screen):
         self._pressed.clear()
         self._ls = [0.0, 0.0]
         self._rs = [0.0, 0.0]
-        self._status.text = "Pulsa los botones o mueve las palancas para comprobarlos."
+        self._last_pressed = "Ninguno"
+        self._status.text = "Presiona cualquier botón o mueve los sticks"
         self._status.color = TEXT_MAIN
         self._redraw_pad()
 
@@ -1953,174 +2106,244 @@ class ControllerTestScreen(Screen):
         root.bind(pos=lambda *a: setattr(self._bg, "pos", root.pos),
                   size=lambda *a: setattr(self._bg, "size", root.size))
 
-        topbar = BoxLayout(orientation="horizontal", size_hint=(1, None),
-                           height=dp(52), padding=[dp(24), dp(8)],
-                           pos_hint={"top": 1})
-        with topbar.canvas.before:
-            self._tb_col = Color(*BG)
-            self._tb = Rectangle(pos=topbar.pos, size=topbar.size)
-        topbar.bind(pos=lambda *a: setattr(self._tb, "pos", topbar.pos),
-                    size=lambda *a: setattr(self._tb, "size", topbar.size))
-
-        back_btn = ButtonBehaviorLabel(text="◀  Volver", font_size=dp(14), bold=True,
-                                       color=SEL_CYAN,
-                                       size_hint=(None, 1), width=dp(110),
-                                       halign="left")
-        back_btn.bind(on_press=lambda *a: self._go_back())
-        topbar.add_widget(back_btn)
-
-        self._title = Label(text="Probar dispositivos de control", font_size=dp(18), bold=True,
-                            color=TEXT_MAIN, size_hint=(1, 1), halign="center")
+        topbar = BoxLayout(
+            orientation="horizontal",
+            size_hint=(1, None),
+            height=dp(56),
+            padding=[dp(28), dp(10)],
+            pos_hint={"top": 1},
+        )
+        self._title = Label(
+            text="Probar dispositivos de control",
+            font_size=dp(19),
+            bold=True,
+            color=TEXT_MAIN,
+            halign="left",
+            valign="middle",
+        )
+        self._title.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         topbar.add_widget(self._title)
-        topbar.add_widget(Widget(size_hint=(None, 1), width=dp(110)))
+
+        btn_back = Button(
+            text="Volver",
+            size_hint=(None, 1),
+            width=dp(120),
+            background_normal="",
+            background_color=SEL_CYAN,
+            color=WHITE,
+            bold=True,
+        )
+        btn_back.bind(on_release=lambda *a: self._go_back())
+        topbar.add_widget(btn_back)
         root.add_widget(topbar)
 
         self._status = Label(
-            text="Pulsa los botones o mueve las palancas para comprobarlos.",
-            font_size=dp(14), color=TEXT_MAIN, halign="center",
-            size_hint=(1, None), height=dp(28),
-            pos_hint={"center_x": 0.5, "top": 0.90},
+            text="Presiona cualquier botón o mueve los sticks",
+            font_size=dp(15),
+            bold=True,
+            color=TEXT_MAIN,
+            halign="center",
+            valign="middle",
+            size_hint=(1, None),
+            height=dp(30),
+            pos_hint={"center_x": 0.5, "top": 0.89},
         )
         root.add_widget(self._status)
 
-        self._pad_widget = Widget(size_hint=(0.85, 0.72),
-                                  pos_hint={"center_x": 0.5, "center_y": 0.46})
-        self._pad_widget.bind(pos=self._redraw_pad, size=self._redraw_pad)
-        root.add_widget(self._pad_widget)
+        self._pad = Widget(size_hint=(0.90, 0.68), pos_hint={"center_x": 0.5, "center_y": 0.48})
+        self._pad.bind(pos=self._redraw_pad, size=self._redraw_pad)
+        root.add_widget(self._pad)
 
-        for name, cfg in self.BUTTONS.items():
+        labels_cfg = ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "-", "+"]
+        for name in labels_cfg:
             lbl = Label(
-                text=cfg["label"], font_size=dp(10), bold=True,
-                color=WHITE, halign="center",
-                size_hint=(None, None), size=(dp(30), dp(30)),
+                text=name,
+                font_size=dp(12),
+                bold=True,
+                color=WHITE,
+                halign="center",
+                valign="middle",
+                size_hint=(None, None),
+                size=(dp(36), dp(36)),
             )
             root.add_widget(lbl)
-            self._btn_widgets[name] = lbl
+            self._btn_labels[name.lower()] = lbl
 
-        self._info = Label(
-            text="Compatible con mandos Bluetooth / USB y teclado",
-            font_size=dp(11), color=TEXT_SUB, halign="center",
-            size_hint=(1, None), height=dp(28),
-            pos_hint={"center_x": 0.5, "y": 0.02},
+        self._stick_info = Label(
+            text="Stick Izq: (0.00, 0.00)    |    Stick Der: (0.00, 0.00)",
+            font_size=dp(13),
+            bold=True,
+            color=TEXT_SUB,
+            halign="center",
+            size_hint=(1, None),
+            height=dp(26),
+            pos_hint={"center_x": 0.5, "y": 0.07},
         )
-        root.add_widget(self._info)
+        root.add_widget(self._stick_info)
 
-        self._pad_widget.bind(pos=self._update_btn_pos, size=self._update_btn_pos)
+        self._hint = Label(
+            text="Toca 'Volver' o mantén ESC / B para regresar al menú",
+            font_size=dp(12),
+            color=TEXT_SUB,
+            halign="center",
+            size_hint=(1, None),
+            height=dp(22),
+            pos_hint={"center_x": 0.5, "y": 0.025},
+        )
+        root.add_widget(self._hint)
+
         self.add_widget(root)
 
     def apply_theme(self):
         self._bg_col.rgba = BG
-        self._tb_col.rgba = BG
         self._title.color = TEXT_MAIN
         self._status.color = TEXT_MAIN
-        self._info.color = TEXT_SUB
+        self._stick_info.color = TEXT_SUB
+        self._hint.color = TEXT_SUB
+        self._redraw_pad()
 
     def _redraw_pad(self, *a):
-        pw = self._pad_widget
-        self._pad_widget.canvas.clear()
-        W2 = pw.width
-        H2 = pw.height
-        cx = pw.x + W2 / 2
-        cy = pw.y + H2 / 2
+        pw = self._pad
+        pw.canvas.clear()
+        if pw.width <= 10 or pw.height <= 10:
+            return
+
+        cx, cy = pw.center_x, pw.center_y
+        unit = min(pw.width * 0.46, pw.height * 0.52)
+
+        body_w = unit * 1.95
+        body_h = unit * 1.05
+        bx = cx - body_w / 2
+        by = cy - body_h / 2
+
+        c_body   = (0.16, 0.17, 0.20, 1)
+        c_grip   = (0.13, 0.14, 0.17, 1)
+        c_idle   = (0.24, 0.25, 0.30, 1)
+        c_border = (0.32, 0.34, 0.40, 1)
 
         with pw.canvas:
-            Color(0.18, 0.18, 0.22, 1)
-            RoundedRectangle(pos=(pw.x + W2*0.05, pw.y + H2*0.15),
-                             size=(W2*0.90, H2*0.72), radius=[dp(30)])
+            Color(0, 0, 0, 0.22)
+            RoundedRectangle(pos=(bx + dp(3), by - dp(6)), size=(body_w, body_h), radius=[unit * 0.28])
 
-            Color(0.14, 0.14, 0.18, 1)
-            Ellipse(pos=(pw.x + W2*0.03, pw.y + H2*0.10), size=(W2*0.28, H2*0.55))
-            Ellipse(pos=(pw.x + W2*0.69, pw.y + H2*0.10), size=(W2*0.28, H2*0.55))
+            for key, gx in [("lt", bx + body_w * 0.10), ("rt", bx + body_w * 0.72)]:
+                active = key in self._pressed
+                Color(*(SEL_CYAN if active else (0.20, 0.21, 0.25, 1)))
+                RoundedRectangle(
+                    pos=(gx, by + body_h * 0.96),
+                    size=(body_w * 0.18, unit * 0.14),
+                    radius=[dp(10), dp(10), 0, 0],
+                )
+                self._pos_label("zl" if key == "lt" else "zr", gx + body_w * 0.09, by + body_h * 1.03, active)
 
-            sr = min(W2, H2) * 0.07
-            scx = pw.x + W2 * 0.31
-            scy = pw.y + H2 * 0.60
-            Color(0.12, 0.12, 0.16, 1)
-            Ellipse(pos=(scx - sr*1.25, scy - sr*1.25), size=(sr*2.5, sr*2.5))
-            ox_l = self._ls[0] * sr * 0.55
-            oy_l = -self._ls[1] * sr * 0.55
-            Color(*((SEL_CYAN) if ("l3" in self._pressed or abs(self._ls[0]) > 0.15 or abs(self._ls[1]) > 0.15) else (0.24, 0.24, 0.30, 1)))
-            Ellipse(pos=(scx + ox_l - sr, scy + oy_l - sr), size=(sr*2, sr*2))
+            for key, gx in [("lb", bx + body_w * 0.08), ("rb", bx + body_w * 0.70)]:
+                active = key in self._pressed
+                Color(*(SEL_CYAN if active else (0.26, 0.27, 0.32, 1)))
+                RoundedRectangle(
+                    pos=(gx, by + body_h * 0.88),
+                    size=(body_w * 0.22, unit * 0.12),
+                    radius=[dp(8)],
+                )
+                self._pos_label("l" if key == "lb" else "r", gx + body_w * 0.11, by + body_h * 0.94, active)
 
-            scx2 = pw.x + W2 * 0.62
-            scy2 = pw.y + H2 * 0.60
-            Color(0.12, 0.12, 0.16, 1)
-            Ellipse(pos=(scx2 - sr*1.25, scy2 - sr*1.25), size=(sr*2.5, sr*2.5))
-            ox_r = self._rs[0] * sr * 0.55
-            oy_r = -self._rs[1] * sr * 0.55
-            Color(*((SEL_CYAN) if ("r3" in self._pressed or abs(self._rs[0]) > 0.15 or abs(self._rs[1]) > 0.15) else (0.24, 0.24, 0.30, 1)))
-            Ellipse(pos=(scx2 + ox_r - sr, scy2 + oy_r - sr), size=(sr*2, sr*2))
+            Color(*c_grip)
+            Ellipse(pos=(bx + body_w * 0.02, by - unit * 0.14), size=(unit * 0.62, unit * 0.78))
+            Ellipse(pos=(bx + body_w * 0.66, by - unit * 0.14), size=(unit * 0.62, unit * 0.78))
 
-            dcx = pw.x + W2 * 0.255
-            dcy = pw.y + H2 * 0.46
-            dw  = min(W2, H2) * 0.055
-            for btn, (ox, oy) in [("up",(0,dw*1.4)), ("down",(0,-dw*1.4)),
-                                  ("left",(-dw*1.4,0)), ("right",(dw*1.4,0))]:
-                col = self.BUTTONS[btn]["active"] if btn in self._pressed else (0.22,0.22,0.28,1)
-                Color(*col)
-                RoundedRectangle(pos=(dcx+ox-dw, dcy+oy-dw),
-                                 size=(dw*2, dw*2), radius=[dp(4)])
-            Color(0.16, 0.16, 0.20, 1)
-            RoundedRectangle(pos=(dcx-dw, dcy-dw), size=(dw*2, dw*2), radius=[dp(2)])
+            Color(*c_body)
+            RoundedRectangle(pos=(bx, by), size=(body_w, body_h), radius=[unit * 0.26])
+            Color(*c_border)
+            Line(rounded_rectangle=[bx, by, body_w, body_h, unit * 0.26], width=dp(1.5))
 
-            brad = min(W2, H2) * 0.048
-            for btn in ["a", "b", "x", "y"]:
-                cfg = self.BUTTONS[btn]
-                bx = pw.x + W2 * cfg["cx"]
-                by = pw.y + H2 * cfg["cy"]
-                col = cfg["active"] if btn in self._pressed else cfg["idle"]
-                Color(0.10, 0.10, 0.14, 1)
-                Ellipse(pos=(bx-brad*1.15, by-brad*1.15), size=(brad*2.3, brad*2.3))
-                Color(*col)
-                Ellipse(pos=(bx-brad, by-brad), size=(brad*2, brad*2))
+            Color(0.12, 0.13, 0.15, 1)
+            RoundedRectangle(
+                pos=(cx - unit * 0.32, by + body_h * 0.22),
+                size=(unit * 0.64, body_h * 0.68),
+                radius=[dp(12)],
+            )
 
-            bumpw = W2 * 0.14
-            bumph = H2 * 0.09
-            for btn, bx in [("lb", pw.x + W2*0.13), ("rb", pw.x + W2*0.73)]:
-                col = self.BUTTONS[btn]["active"] if btn in self._pressed else (0.22,0.22,0.28,1)
-                Color(*col)
-                RoundedRectangle(pos=(bx, pw.y + H2*0.78), size=(bumpw, bumph), radius=[dp(8)])
+            for key, sx, lbl_k in [("select", cx - unit * 0.18, "-"), ("start", cx + unit * 0.18, "+")]:
+                active = key in self._pressed
+                sy = by + body_h * 0.72
+                r_btn = unit * 0.055
+                Color(*(SEL_CYAN if active else c_idle))
+                Ellipse(pos=(sx - r_btn, sy - r_btn), size=(r_btn * 2, r_btn * 2))
+                self._pos_label(lbl_k, sx, sy, active)
 
-            for btn, bx in [("lt", pw.x + W2*0.08), ("rt", pw.x + W2*0.73)]:
-                col = self.BUTTONS[btn]["active"] if btn in self._pressed else (0.18,0.18,0.22,1)
-                Color(*col)
-                RoundedRectangle(pos=(bx, pw.y + H2*0.87), size=(bumpw, bumph*0.8), radius=[dp(6)])
+            ls_cx = bx + body_w * 0.22
+            ls_cy = by + body_h * 0.62
+            self._draw_stick(ls_cx, ls_cy, unit, self._ls, "l3" in self._pressed)
 
-            for btn in ["select", "start"]:
-                cfg = self.BUTTONS[btn]
-                bx = pw.x + W2 * cfg["cx"]
-                by = pw.y + H2 * cfg["cy"]
-                r2 = min(W2, H2) * cfg["r"]
-                col = cfg["active"] if btn in self._pressed else cfg["idle"]
-                Color(*col)
-                Ellipse(pos=(bx-r2, by-r2), size=(r2*2, r2*2))
+            dp_cx = bx + body_w * 0.34
+            dp_cy = by + body_h * 0.32
+            arm = unit * 0.085
+            Color(0.11, 0.12, 0.14, 1)
+            RoundedRectangle(pos=(dp_cx - arm * 0.55, dp_cy - arm * 1.55), size=(arm * 1.1, arm * 3.1), radius=[dp(4)])
+            RoundedRectangle(pos=(dp_cx - arm * 1.55, dp_cy - arm * 0.55), size=(arm * 3.1, arm * 1.1), radius=[dp(4)])
 
-            Color(0.14, 0.14, 0.18, 1)
-            Ellipse(pos=(cx - min(W2,H2)*0.06, cy + H2*0.08),
-                    size=(min(W2,H2)*0.12, min(W2,H2)*0.12))
+            dpad_dirs = [
+                ("up",    dp_cx, dp_cy + arm * 1.05),
+                ("down",  dp_cx, dp_cy - arm * 1.05),
+                ("left",  dp_cx - arm * 1.05, dp_cy),
+                ("right", dp_cx + arm * 1.05, dp_cy),
+            ]
+            for d_key, dx, dy in dpad_dirs:
+                if d_key in self._pressed:
+                    Color(*SEL_CYAN)
+                    RoundedRectangle(pos=(dx - arm * 0.45, dy - arm * 0.45), size=(arm * 0.9, arm * 0.9), radius=[dp(3)])
 
-        self._update_btn_pos()
+            ab_cx = bx + body_w * 0.78
+            ab_cy = by + body_h * 0.60
+            dist = unit * 0.165
+            r_face = unit * 0.078
+            face_btns = [
+                ("x", ab_cx, ab_cy + dist, (0.08, 0.58, 0.95, 1)),
+                ("b", ab_cx, ab_cy - dist, (0.95, 0.62, 0.08, 1)),
+                ("y", ab_cx - dist, ab_cy, (0.12, 0.80, 0.32, 1)),
+                ("a", ab_cx + dist, ab_cy, (0.92, 0.14, 0.20, 1)),
+            ]
+            for f_key, fx, fy, active_col in face_btns:
+                active = f_key in self._pressed
+                Color(*(active_col if active else c_idle))
+                Ellipse(pos=(fx - r_face, fy - r_face), size=(r_face * 2, r_face * 2))
+                Color(*c_border)
+                Line(circle=(fx, fy, r_face), width=dp(1.2))
+                self._pos_label(f_key, fx, fy, active)
 
-    def _update_btn_pos(self, *a):
-        pw = self._pad_widget
-        W2 = pw.width
-        H2 = pw.height
-        for name, cfg in self.BUTTONS.items():
-            if name not in self._btn_widgets:
-                continue
-            lbl = self._btn_widgets[name]
-            bx = pw.x + W2 * cfg["cx"]
-            by = pw.y + H2 * cfg["cy"]
-            lbl.pos  = (bx - dp(15), by - dp(15))
-            lbl.size = (dp(30), dp(30))
-            lbl.color = WHITE if name in self._pressed else (0.68, 0.68, 0.74, 1)
+            rs_cx = bx + body_w * 0.66
+            rs_cy = by + body_h * 0.32
+            self._draw_stick(rs_cx, rs_cy, unit, self._rs, "r3" in self._pressed)
+
+    def _draw_stick(self, scx, scy, unit, vec, pressed):
+        r_base = unit * 0.155
+        r_cap  = unit * 0.105
+        Color(0.10, 0.11, 0.13, 1)
+        Ellipse(pos=(scx - r_base, scy - r_base), size=(r_base * 2, r_base * 2))
+        Color(0.28, 0.30, 0.36, 1)
+        Line(circle=(scx, scy, r_base), width=dp(1.3))
+
+        ox = vec[0] * (r_base - r_cap * 0.55)
+        oy = -vec[1] * (r_base - r_cap * 0.55)
+        moved = pressed or abs(vec[0]) > 0.12 or abs(vec[1]) > 0.12
+
+        Color(*(SEL_CYAN if moved else (0.24, 0.25, 0.30, 1)))
+        Ellipse(pos=(scx + ox - r_cap, scy + oy - r_cap), size=(r_cap * 2, r_cap * 2))
+        Color(0.14, 0.15, 0.18, 1)
+        Line(circle=(scx + ox, scy + oy, r_cap * 0.72), width=dp(1.2))
+
+    def _pos_label(self, key, x, y, active):
+        lbl = self._btn_labels.get(key)
+        if not lbl:
+            return
+        lbl.center_x = x
+        lbl.center_y = y
+        lbl.color = WHITE if active else (0.78, 0.80, 0.85, 1)
 
     def _press(self, name):
         if not name:
             return
         self._pressed.add(name)
         self._last_pressed = name.upper()
-        self._status.text = f"✓  Botón activo:  {self._last_pressed}"
+        self._status.text = f"Botón presionado: {self._last_pressed}"
         self._status.color = SEL_CYAN
         self._redraw_pad()
 
@@ -2129,7 +2352,7 @@ class ControllerTestScreen(Screen):
             return
         self._pressed.discard(name)
         if not self._pressed:
-            self._status.text = f"Último botón: {self._last_pressed}   — Pulsa otro botón..."
+            self._status.text = f"Último botón: {self._last_pressed}"
             self._status.color = TEXT_MAIN
         self._redraw_pad()
 
@@ -2148,14 +2371,6 @@ class ControllerTestScreen(Screen):
         self._release(self.KEYMAP.get(key))
         return False
 
-    _JOY_BTN = {
-        0: "a", 1: "b", 2: "x", 3: "y",
-        4: "lb", 5: "rb", 6: "lt", 7: "rt",
-        8: "select", 9: "start",
-        10: "l3", 11: "r3",
-        12: "up", 13: "down", 14: "left", 15: "right",
-    }
-
     def _joy_down(self, window, stickid, buttonid):
         if self.manager and self.manager.current != "controller_test":
             return
@@ -2170,8 +2385,7 @@ class ControllerTestScreen(Screen):
         if self.manager and self.manager.current != "controller_test":
             return
         x, y = value
-        for btn, cond in [("left", x < 0), ("right", x > 0),
-                          ("up",   y > 0), ("down",  y < 0)]:
+        for btn, cond in [("left", x < 0), ("right", x > 0), ("up", y > 0), ("down", y < 0)]:
             if cond:
                 self._press(btn)
             else:
@@ -2193,15 +2407,14 @@ class ControllerTestScreen(Screen):
         elif axisid == 3:
             self._rs[1] = norm
         elif axisid == 4:
-            if norm > 0.45:
-                self._press("lt")
-            else:
-                self._release("lt")
+            self._press("lt") if norm > 0.45 else self._release("lt")
         elif axisid == 5:
-            if norm > 0.45:
-                self._press("rt")
-            else:
-                self._release("rt")
+            self._press("rt") if norm > 0.45 else self._release("rt")
+
+        self._stick_info.text = (
+            f"Stick Izq: ({self._ls[0]:+.2f}, {-self._ls[1]:+.2f})    |    "
+            f"Stick Der: ({self._rs[0]:+.2f}, {-self._rs[1]:+.2f})"
+        )
         self._redraw_pad()
 
     def _go_back(self):
@@ -2215,7 +2428,7 @@ class ControllerTestScreen(Screen):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class SwitchLauncherApp(App):
-    title = "Switch Qlaunch"
+    title = "NXDeck"
 
     def _config_path(self):
         return os.path.join(self.user_data_dir, "config.json")

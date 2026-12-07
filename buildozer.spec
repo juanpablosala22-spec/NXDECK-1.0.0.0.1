@@ -17,8 +17,8 @@ fullscreen = 1
 icon.filename = %(source.dir)s/assets/app_icon.png
 presplash.color = #EBEBEB
 
-# QUERY_ALL_PACKAGES: sin esto Android 11+ no deja listar las apps instaladas
-android.permissions = INTERNET,ACCESS_NETWORK_STATE,QUERY_ALL_PACKAGES
+# QUERY_ALL_PACKAGES y REQUEST_INSTALL_PACKAGES necesarios para listar y actualizar apps
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,QUERY_ALL_PACKAGES,REQUEST_INSTALL_PACKAGES
 
 android.api = 33
 android.minapi = 24
