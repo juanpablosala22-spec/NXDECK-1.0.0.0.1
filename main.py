@@ -1910,7 +1910,7 @@ class SettingsScreen(Screen):
                     else:
                         self._toast_msg("Tu launcher está actualizado.")
                 
-                check_github_update(CURRENT_VERSION, "tu-usuario", "nxdeck", cb)
+                check_github_update(CURRENT_VERSION, "juanpablosala22-spec", "NXDECK-1.0.0.1", cb)
 
             row_button("Buscar actualizaciones (OTA)", check_updates_action, accent=True)
 
