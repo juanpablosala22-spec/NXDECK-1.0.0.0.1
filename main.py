@@ -1,6 +1,6 @@
 """
-Nintendo Switch Qlaunch UI — Launcher Android / Multiplataforma
-Código completo e integrado en un solo archivo principal (main.py).
+NXDeck / Qlaunch UI — Launcher Android / Multiplataforma
+Código completo, integrado y corregido (main.py).
 """
 
 import datetime
@@ -251,6 +251,8 @@ def fetch_weather_data(callback):
 
 def get_installed_android_apps():
     apps = []
+    if IS_PC:
+        return apps
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
@@ -263,6 +265,8 @@ def get_installed_android_apps():
         intent = Intent(Intent.ACTION_MAIN, None)
         intent.addCategory(Intent.CATEGORY_LAUNCHER)
         resolve_list = pm.queryIntentActivities(intent, 0)
+        if not resolve_list:
+            return apps
 
         seen = set()
         palette = [
@@ -277,30 +281,37 @@ def get_installed_android_apps():
 
         count = resolve_list.size()
         for i in range(count):
-            ri = resolve_list.get(i)
-            act_info = ri.activityInfo
-            pkg = act_info.packageName
-            if not pkg or pkg == my_pkg or pkg in seen:
+            try:
+                ri = resolve_list.get(i)
+                if not ri or not ri.activityInfo:
+                    continue
+                act_info = ri.activityInfo
+                pkg = str(act_info.packageName)
+                if not pkg or pkg == my_pkg or pkg in seen:
+                    continue
+                seen.add(pkg)
+
+                label_obj = ri.loadLabel(pm)
+                label = str(label_obj.toString()) if label_obj else pkg
+                
+                activity = str(act_info.name) if act_info.name else ""
+                full_component = f"{pkg}/{activity}" if activity else pkg
+                col = palette[len(apps) % len(palette)]
+
+                apps.append({
+                    "name": label,
+                    "icon": "android_app",
+                    "color": col,
+                    "pkg": full_component,
+                    "pc": None,
+                    "imported": True,
+                })
+            except Exception:
                 continue
-            seen.add(pkg)
-
-            label = str(ri.loadLabel(pm))
-            activity = act_info.name
-            full_component = f"{pkg}/{activity}" if activity else pkg
-            col = palette[len(apps) % len(palette)]
-
-            apps.append({
-                "name": label,
-                "icon": "android_app",
-                "color": col,
-                "pkg": full_component,
-                "pc": None,
-                "imported": True,
-            })
 
         apps.sort(key=lambda x: x["name"].lower())
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"Error escaneando apps: {e}")
     return apps
 
 
@@ -1694,7 +1705,7 @@ class SettingsScreen(Screen):
         self._body.add_widget(self._left_scroll)
 
         self._right_scroll = ScrollView(size_hint=(1, 1), bar_width=dp(4))
-        self._right = BoxLayout(orientation="vertical", spacing=dp(12), padding=[dp(22), dp(20), dp(22), dp(20)], size_hint_y=None)
+        self._right = BoxLayout(orientation="vertical", spacing=dp(14), padding=[dp(22), dp(20), dp(22), dp(20)], size_hint_y=None)
         self._right.bind(minimum_height=self._right.setter("height"))
         self._right_scroll.add_widget(self._right)
 
@@ -1882,7 +1893,7 @@ class SettingsScreen(Screen):
             header("Acerca de NXDeck y Actualizaciones")
             desc = Label(
                 text=f"NXDeck v{CURRENT_VERSION}\nLauncher estilo consola desarrollado con Kivy y Python.\n\nComprueba si hay nuevas versiones publicadas en GitHub.",
-                font_size=dp(14), color=TEXT_MAIN, size_hint=(1, None), height=dp(100), halign="left", valign="top"
+                font_size=dp(14), color=TEXT_MAIN, size_hint=(1, None), height=dp(110), halign="left", valign="top"
             )
             desc.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             self._right.add_widget(desc)
