@@ -18,8 +18,7 @@ icon.filename = %(source.dir)s/assets/app_icon.png
 presplash.color = #EBEBEB
 
 # QUERY_ALL_PACKAGES y REQUEST_INSTALL_PACKAGES necesarios para listar y actualizar apps
-android.permissions = INTERNET,ACCESS_NETWORK_STATE,QUERY_ALL_PACKAGES,REQUEST_INSTALL_PACKAGES
-
+android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,REQUEST_INSTALL_PACKAGES,QUERY_ALL_PACKAGES
 android.api = 33
 android.minapi = 24
 android.ndk = 25b

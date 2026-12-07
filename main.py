@@ -257,6 +257,7 @@ def get_installed_android_apps():
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
         Intent = autoclass("android.content.Intent")
+        PackageManager = autoclass("android.content.pm.PackageManager")
 
         context = PythonActivity.mActivity
         pm = context.getPackageManager()
@@ -264,21 +265,13 @@ def get_installed_android_apps():
 
         intent = Intent(Intent.ACTION_MAIN, None)
         intent.addCategory(Intent.CATEGORY_LAUNCHER)
+        
+        # Usar MATCH_ALL (0x00010000) si es necesario para evitar filtros estrictos de visibilidad
         resolve_list = pm.queryIntentActivities(intent, 0)
         if not resolve_list:
             return apps
 
         seen = set()
-        palette = [
-            [0.12, 0.36, 0.78, 1],
-            [0.10, 0.52, 0.72, 1],
-            [0.24, 0.24, 0.30, 1],
-            [0.36, 0.25, 0.72, 1],
-            [0.08, 0.55, 0.36, 1],
-            [0.78, 0.16, 0.24, 1],
-            [0.85, 0.42, 0.08, 1],
-        ]
-
         count = resolve_list.size()
         for i in range(count):
             try:
@@ -296,12 +289,11 @@ def get_installed_android_apps():
                 
                 activity = str(act_info.name) if act_info.name else ""
                 full_component = f"{pkg}/{activity}" if activity else pkg
-                col = palette[len(apps) % len(palette)]
 
                 apps.append({
                     "name": label,
                     "icon": "android_app",
-                    "color": col,
+                    "color": [0.12, 0.36, 0.78, 1],
                     "pkg": full_component,
                     "pc": None,
                     "imported": True,
