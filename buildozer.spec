@@ -10,7 +10,7 @@ source.exclude_dirs = .venv,venv_kivy,.git,.github,bin,.buildozer,__pycache__
 source.exclude_patterns = *.pyc,*.zip
 
 # pyjnius y android: main.py los usa (apps instaladas, bateria, pantalla completa)
-requirements = python3,kivy==2.3.0,pyjnius,android
+requirements = python3,kivy==2.3.0,pyjnius,android,openssl,certifi
 
 orientation = landscape-reverse
 fullscreen = 1

@@ -12,6 +12,7 @@ import math
 import shutil
 import json
 import urllib.request
+import urllib.error
 import threading
 
 from kivy.app import App
@@ -237,7 +238,7 @@ def fetch_weather_data(callback):
         try:
             url = "https://api.open-meteo.com/v1/forecast?latitude=-31.5374&longitude=-68.5364&current_weather=true"
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=4) as resp:
+            with urllib.request.urlopen(req, timeout=6, context=_ssl_context()) as resp:
                 data = json.loads(resp.read().decode())
                 cw = data.get("current_weather", {})
                 temp = cw.get("temperature", 22)
@@ -334,26 +335,56 @@ def request_and_start_overlay():
         print(f"Error al iniciar el overlay: {e}")
 
 
+def _ssl_context():
+    """Contexto SSL con CA de certifi (en Android no hay CA del sistema para Python)."""
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _version_tuple(v):
+    import re
+    nums = re.findall(r"\d+", str(v or ""))
+    return tuple(int(n) for n in nums) or (0,)
+
+
 def check_github_update(current_version, repo_owner, repo_name, callback):
+    """callback(has_update, latest_tag_o_error, apk_url). has_update=None => hubo error."""
     def worker():
         try:
             url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/releases/latest"
-            req = urllib.request.Request(url, headers={'User-Agent': 'NXDeck-App'})
-            with urllib.request.urlopen(req, timeout=5) as response:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "NXDeck-App",
+                "Accept": "application/vnd.github+json",
+            })
+            with urllib.request.urlopen(req, timeout=10, context=_ssl_context()) as response:
                 data = json.loads(response.read().decode())
-                latest_tag = data.get("tag_name", "").strip("v").strip()
-                
-                apk_url = ""
-                for asset in data.get("assets", []):
-                    if asset.get("name", "").endswith(".apk"):
-                        apk_url = asset.get("browser_download_url")
-                        break
-                
-                has_update = latest_tag and latest_tag != current_version
-                Clock.schedule_once(lambda dt: callback(has_update, latest_tag, apk_url), 0)
+
+            raw_tag = str(data.get("tag_name", "")).strip()
+            latest_tag = raw_tag.lstrip("vV").strip()
+
+            apk_url = ""
+            for asset in data.get("assets", []):
+                if str(asset.get("name", "")).lower().endswith(".apk"):
+                    apk_url = asset.get("browser_download_url") or ""
+                    break
+
+            has_update = bool(latest_tag) and _version_tuple(latest_tag) > _version_tuple(current_version)
+            Clock.schedule_once(lambda dt: callback(has_update, latest_tag, apk_url), 0)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                msg = "No hay releases publicadas (o el repo es privado)."
+            else:
+                msg = f"GitHub respondió HTTP {e.code}."
+            print(f"Error al comprobar actualizaciones: {e}")
+            Clock.schedule_once(lambda dt: callback(None, msg, ""), 0)
         except Exception as e:
             print(f"Error al comprobar actualizaciones: {e}")
-            Clock.schedule_once(lambda dt: callback(False, "", ""), 0)
+            msg = f"Sin conexión o error SSL: {e}"
+            Clock.schedule_once(lambda dt: callback(None, msg, ""), 0)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -363,15 +394,28 @@ def download_and_install_update(apk_url, on_progress_callback):
         try:
             app = App.get_running_app()
             save_path = os.path.join(app.user_data_dir, "update.apk")
-            
-            def reporthook(blocknum, blocksize, totalsize):
-                if totalsize > 0:
-                    percent = min(100, int(blocknum * blocksize * 100 / totalsize))
-                    Clock.schedule_once(lambda dt: on_progress_callback(f"Descargando... {percent}%"), 0)
 
-            urllib.request.urlretrieve(apk_url, save_path, reporthook)
+            req = urllib.request.Request(apk_url, headers={"User-Agent": "NXDeck-App"})
+            with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp, open(save_path, "wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done = 0
+                last_pct = -1
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total > 0:
+                        pct = min(100, int(done * 100 / total))
+                        if pct != last_pct:
+                            last_pct = pct
+                            Clock.schedule_once(lambda dt, p=pct: on_progress_callback(f"Descargando... {p}%"), 0)
+
             Clock.schedule_once(lambda dt: on_progress_callback("Descarga completa. Abriendo instalador..."), 0)
-            _trigger_android_installer(save_path)
+            if not _trigger_android_installer(save_path):
+                _open_url_android(apk_url)
+                Clock.schedule_once(lambda dt: on_progress_callback("Abriendo la descarga en el navegador..."), 0)
         except Exception as e:
             print(f"Error en la actualización: {e}")
             Clock.schedule_once(lambda dt: on_progress_callback("Error al descargar la actualización."), 0)
@@ -379,10 +423,23 @@ def download_and_install_update(apk_url, on_progress_callback):
     threading.Thread(target=worker, daemon=True).start()
 
 
+def _open_url_android(url):
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        PythonActivity.mActivity.startActivity(intent)
+    except Exception as e:
+        print(f"No se pudo abrir el navegador: {e}")
+
+
 def _trigger_android_installer(apk_path):
     if IS_PC:
         print("La instalación automática de APKs solo funciona en Android.")
-        return
+        return True
     try:
         from jnius import autoclass
         PythonActivity = autoclass("org.kivy.android.PythonActivity")
@@ -408,8 +465,10 @@ def _trigger_android_installer(apk_path):
             intent.setDataAndType(uri, "application/vnd.android.package-archive")
 
         context.startActivity(intent)
+        return True
     except Exception as e:
         print(f"No se pudo abrir el instalador de Android: {e}")
+        return False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1895,7 +1954,9 @@ class SettingsScreen(Screen):
             def check_updates_action():
                 self._toast_msg("Buscando actualizaciones...")
                 def cb(has_update, new_version, apk_url):
-                    if has_update:
+                    if has_update is None:
+                        self._toast_msg(f"No se pudo comprobar: {new_version}")
+                    elif has_update:
                         self._toast_msg(f"¡Nueva versión v{new_version} disponible! Descargando...")
                         if apk_url:
                             download_and_install_update(apk_url, lambda msg: self._toast_msg(msg))
