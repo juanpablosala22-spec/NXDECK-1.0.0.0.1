@@ -66,7 +66,7 @@ _ANDROID_PKG_TEX_CACHE = {}
 
 CURRENT_VERSION = "0.5.0"  # el workflow la reemplaza con el tag al publicar (vX.Y.Z)
 # Texto que se muestra en Ajustes > Acerca de. Cambialo en cada version.
-WHATS_NEW = "Novedades: prueba de actualización OTA. Si ves este texto, la actualización funcionó."
+WHATS_NEW = "Novedades: tarjetas más chicas (se ve el tiempo jugado), cartel para cerrar el juego con Start y menú flotante automático al abrir la app."
 GITHUB_OWNER = "juanpablosala22-spec"
 GITHUB_REPO = "NXDECK-1.0.0.0.1"
 
@@ -483,6 +483,69 @@ def resume_overlay_if_pending():
             _overlay_start_service()
     except Exception as e:
         print(f"Error al reanudar el overlay: {e}")
+
+
+# ── Juego abierto desde el launcher (para el cartel "cerrar juego") ──────────
+RUNNING_FILE = "running_game.txt"
+
+
+def _running_path():
+    from jnius import autoclass
+    PythonActivity = autoclass("org.kivy.android.PythonActivity")
+    return str(PythonActivity.mActivity.getFilesDir().getAbsolutePath()) + "/" + RUNNING_FILE
+
+
+def set_running_game(pkg, name):
+    """Guarda el ultimo juego lanzado; el menu flotante (otro proceso) lo lee del mismo archivo."""
+    if IS_PC:
+        return
+    try:
+        with open(_running_path(), "w", encoding="utf-8") as f:
+            f.write(str(pkg) + "\n" + str(name or pkg))
+    except Exception as e:
+        print(f"Error guardando juego en ejecucion: {e}")
+
+
+def get_running_game():
+    """-> (paquete, nombre) o None."""
+    if IS_PC:
+        return None
+    try:
+        with open(_running_path(), "r", encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        if lines and lines[0].strip():
+            return lines[0].strip(), (lines[1].strip() if len(lines) > 1 and lines[1].strip() else lines[0].strip())
+    except Exception:
+        pass
+    return None
+
+
+def clear_running_game():
+    try:
+        os.remove(_running_path())
+    except Exception:
+        pass
+
+
+def close_running_game():
+    """Cierra el ultimo juego abierto. Se llama con el launcher al frente (el juego queda en segundo plano)."""
+    info = get_running_game()
+    if not info:
+        return False
+    pkg = info[0].split("/", 1)[0]
+    try:
+        from jnius import autoclass
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        Context = autoclass("android.content.Context")
+        am = PythonActivity.mActivity.getSystemService(Context.ACTIVITY_SERVICE)
+        am.killBackgroundProcesses(pkg)
+        # algunos juegos tardan en pasar a segundo plano: segundo intento
+        Clock.schedule_once(lambda dt: am.killBackgroundProcesses(pkg), 1.5)
+    except Exception as e:
+        print(f"Error cerrando el juego: {e}")
+        return False
+    clear_running_game()
+    return True
 
 
 def stop_overlay():
@@ -1071,6 +1134,7 @@ def launch(data):
             if intent is not None:
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 context.startActivity(intent)
+                set_running_game(package_name, data.get("name", ""))
             else:
                 play_sound("Error.wav")
         except Exception:
@@ -1366,6 +1430,21 @@ class DockIcon(ButtonBehavior, Widget):
 # HOME SCREEN (Pantalla Principal)
 # ─────────────────────────────────────────────────────────────────────────────
 
+class _Scrim(FloatLayout):
+    """Fondo oscuro que se come los toques para que no lleguen a las tarjetas de atras."""
+    def on_touch_down(self, touch):
+        super().on_touch_down(touch)
+        return True
+
+    def on_touch_move(self, touch):
+        super().on_touch_move(touch)
+        return True
+
+    def on_touch_up(self, touch):
+        super().on_touch_up(touch)
+        return True
+
+
 class HomeScreen(Screen):
     game_sel = NumericProperty(0)
     dock_sel = NumericProperty(0)
@@ -1378,6 +1457,9 @@ class HomeScreen(Screen):
         self._focus  = "games"
         self._root = None
         self._stick_cooldown = 0.0
+        self._dlg = None
+        self._dlg_sel = 0   # 0 = Cerrar juego, 1 = Cancelar
+        self._dlg_btns = []
         self._build()
         Window.bind(on_key_down=self._key)
         Window.bind(on_joy_button_down=self._joy_down,
@@ -1456,7 +1538,7 @@ class HomeScreen(Screen):
             halign="right",
             valign="middle",
             size_hint=(None, None),
-            size=(dp(360), dp(28)),
+            size=(dp(460), dp(28)),
         )
         self._hints.bind(size=lambda inst, val: setattr(inst, "text_size", val))
         root.add_widget(self._hints)
@@ -1589,10 +1671,12 @@ class HomeScreen(Screen):
             self._weather_lbl.pos = (W - dp(365), H - TOP_H + dp(14))
             self._weather_lbl.color = TEXT_MAIN
 
-        tile_area_h = GameTile.SEL_SIZE + dp(36)
-        scroll_y = FOOTER_H + DOCK_H + dp(14)
-        if scroll_y + tile_area_h + TITLE_H > H - TOP_H:
-            scroll_y = max(FOOTER_H + DOCK_H, (H - TOP_H - tile_area_h) * 0.5)
+        # Tarjetas: se achican para que siempre quede lugar al titulo (nombre + horas jugadas)
+        scroll_y = FOOTER_H + DOCK_H + dp(8)
+        room = H - TOP_H - TITLE_H - dp(6) - scroll_y
+        sel = max(dp(96), min(dp(180), room - dp(36)))
+        self._apply_tile_size(sel)
+        tile_area_h = sel + dp(36)
 
         if hasattr(self, "scroll"):
             self.scroll.size = (W, tile_area_h)
@@ -1623,8 +1707,17 @@ class HomeScreen(Screen):
             self._redraw_console_icon()
 
         if hasattr(self, "_hints"):
-            self._hints.pos = (W - dp(392), dp(8))
+            self._hints.pos = (W - dp(492), dp(8))
             self._hints.color = TEXT_MAIN
+
+    def _apply_tile_size(self, sel):
+        if abs(GameTile.SEL_SIZE - sel) < 0.5:
+            return
+        GameTile.SEL_SIZE = sel
+        GameTile.BASE_SIZE = sel * 0.92
+        for t in self._gtiles:
+            s = GameTile.SEL_SIZE if t.selected else GameTile.BASE_SIZE
+            t.size = (s, s)
 
     def _redraw_avatar(self):
         self._avatar.canvas.clear()
@@ -1857,6 +1950,100 @@ class HomeScreen(Screen):
             self._update_games()
             self._update_dock()
 
+    # ── Cartel: ¿cerrar el juego abierto? (boton Start) ──────────────────
+    def _open_close_dialog(self):
+        if self._dlg is not None or IS_PC:
+            return
+        info = get_running_game()
+        if not info:
+            return
+        _, name = info
+        play_sound("Enter & Back.wav")
+
+        dlg = _Scrim(size_hint=(1, 1))
+        with dlg.canvas.before:
+            Color(0, 0, 0, 0.70)
+            bg = Rectangle(pos=dlg.pos, size=dlg.size)
+        dlg.bind(pos=lambda *a: setattr(bg, "pos", dlg.pos),
+                 size=lambda *a: setattr(bg, "size", dlg.size))
+
+        panel = BoxLayout(orientation="vertical", size_hint=(None, None),
+                          size=(dp(400), dp(200)), padding=dp(18), spacing=dp(8),
+                          pos_hint={"center_x": 0.5, "center_y": 0.5})
+        with panel.canvas.before:
+            Color(0.11, 0.12, 0.16, 1)
+            pbg = RoundedRectangle(pos=panel.pos, size=panel.size, radius=[dp(10)])
+            Color(SEL_CYAN[0], SEL_CYAN[1], SEL_CYAN[2], 1)
+            pline = Line(rounded_rectangle=[panel.x, panel.y, panel.width, panel.height, dp(10)], width=dp(1.6))
+        panel.bind(
+            pos=lambda *a: (setattr(pbg, "pos", panel.pos),
+                            setattr(pline, "rounded_rectangle", [panel.x, panel.y, panel.width, panel.height, dp(10)])),
+            size=lambda *a: (setattr(pbg, "size", panel.size),
+                             setattr(pline, "rounded_rectangle", [panel.x, panel.y, panel.width, panel.height, dp(10)])))
+
+        panel.add_widget(Label(text="¿Querés cerrar el juego?", font_size=dp(20), bold=True,
+                               color=(1, 1, 1, 1), size_hint=(1, None), height=dp(34)))
+        nm = Label(text=name, font_size=dp(15), color=SEL_CYAN, size_hint=(1, 1),
+                   halign="center", valign="middle")
+        nm.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        panel.add_widget(nm)
+
+        row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(48), spacing=dp(12))
+        b_close = Button(text="Cerrar juego", font_size=dp(16), bold=True, background_normal="",
+                         background_down="", color=(1, 1, 1, 1))
+        b_cancel = Button(text="Cancelar", font_size=dp(16), bold=True, background_normal="",
+                          background_down="", color=(1, 1, 1, 1))
+        b_close.bind(on_release=lambda *a: self._dlg_confirm())
+        b_cancel.bind(on_release=lambda *a: self._close_dialog())
+        row.add_widget(b_close)
+        row.add_widget(b_cancel)
+        panel.add_widget(row)
+
+        dlg.add_widget(panel)
+        self._dlg = dlg
+        self._dlg_btns = [b_close, b_cancel]
+        self._dlg_sel = 1   # por defecto "Cancelar": un toque de mas no cierra el juego
+        self._dlg_paint()
+        self._root.add_widget(dlg)
+
+    def _dlg_paint(self):
+        for i, b in enumerate(self._dlg_btns):
+            on = (i == self._dlg_sel)
+            if i == 0:
+                b.background_color = (0.85, 0.22, 0.25, 1) if on else (0.30, 0.16, 0.18, 1)
+            else:
+                b.background_color = (0.04, 0.72, 0.90, 1) if on else (0.20, 0.22, 0.28, 1)
+
+    def _close_dialog(self):
+        if self._dlg is not None:
+            try:
+                self._root.remove_widget(self._dlg)
+            except Exception:
+                pass
+        self._dlg = None
+        self._dlg_btns = []
+
+    def _dlg_confirm(self):
+        if self._dlg_sel != 0:
+            self._close_dialog()
+            return
+        self._close_dialog()
+        play_sound("Turn Off.wav")
+        close_running_game()
+        self._refresh_hints()
+
+    def _dlg_move(self, delta):
+        self._dlg_sel = max(0, min(1, self._dlg_sel + delta))
+        self._dlg_paint()
+
+    def _refresh_hints(self):
+        if not hasattr(self, "_hints"):
+            return
+        if get_running_game():
+            self._hints.text = "(Y) Importar    (A) Iniciar    (START) Cerrar juego"
+        else:
+            self._hints.text = "(Y) Importar Apps    (A) Iniciar"
+
     def _activate_selected(self):
         if self._focus == "games" and self._gtiles:
             launch(self._gtiles[self.game_sel].data)
@@ -1867,7 +2054,20 @@ class HomeScreen(Screen):
         if self.manager and self.manager.current != "home":
             return False
 
-        if key in (275, ord('d'), 1073741931):
+        if self._dlg is not None:
+            if key in (276, ord('a'), 1073741930):
+                self._dlg_move(-1)
+            elif key in (275, ord('d'), 1073741931):
+                self._dlg_move(+1)
+            elif key in (13, ord('z'), ord(' '), 1073741925):
+                self._dlg_confirm()
+            elif key in (27, 1073741924, 1073741944):
+                self._close_dialog()
+            return True
+
+        if key in (1073741944, ord('p')):
+            self._open_close_dialog()
+        elif key in (275, ord('d'), 1073741931):
             self._nav_right()
         elif key in (276, ord('a'), 1073741930):
             self._nav_left()
@@ -1897,7 +2097,19 @@ class HomeScreen(Screen):
     def _joy_down(self, window, stickid, buttonid):
         if self.manager and self.manager.current != "home":
             return
-        if buttonid == 0:
+        if self._dlg is not None:
+            if buttonid == 0:
+                self._dlg_confirm()
+            elif buttonid in (1, 9):
+                self._close_dialog()
+            elif buttonid in (13, 4):
+                self._dlg_move(-1)
+            elif buttonid in (14, 5):
+                self._dlg_move(+1)
+            return
+        if buttonid == 9:
+            self._open_close_dialog()
+        elif buttonid == 0:
             self._activate_selected()
         elif buttonid == 1:
             self._nav_up()
@@ -1924,6 +2136,12 @@ class HomeScreen(Screen):
         if self.manager and self.manager.current != "home":
             return
         x, y = value
+        if self._dlg is not None:
+            if x < 0:
+                self._dlg_move(-1)
+            elif x > 0:
+                self._dlg_move(+1)
+            return
         if x < 0:
             self._nav_left()
         elif x > 0:
@@ -1945,6 +2163,11 @@ class HomeScreen(Screen):
             return
         self._stick_cooldown = now
 
+        if self._dlg is not None:
+            if axisid == 0:
+                self._dlg_move(-1 if norm < 0 else +1)
+            return
+
         if axisid == 0:
             if norm < 0:
                 self._nav_left()
@@ -1960,6 +2183,8 @@ class HomeScreen(Screen):
         play_sound("Home.wav")
         self.reload_games()
         self.refresh_playtime()
+        self._close_dialog()
+        self._refresh_hints()
         self.opacity = 0
         Animation(opacity=1, duration=0.35).start(self)
 
@@ -2502,6 +2727,8 @@ class SettingsScreen(Screen):
             header("Menú Flotante sobre Juegos (Overlay)")
             row_button("Activar Menú Flotante y Permisos", lambda: request_and_start_overlay(), accent=True)
             row_button("Detener Menú Flotante", lambda: stop_overlay())
+            row_toggle("Iniciar el menú flotante al abrir la app",
+                       cfg.get("overlay_autostart", True), self._set_overlay_autostart)
             row_button("Permiso para controlar el brillo", lambda: request_write_settings())
 
             diag_lbl = Label(
@@ -2598,6 +2825,15 @@ class SettingsScreen(Screen):
         app.config_data["sound_enabled"] = bool(v)
         app.save_config()
         self._toast_msg(f"Efectos de sonido: {'ACTIVADOS' if v else 'DESACTIVADOS'}")
+
+    def _set_overlay_autostart(self, v):
+        play_sound("Enter & Back.wav")
+        app = App.get_running_app()
+        if not app:
+            return
+        app.config_data["overlay_autostart"] = bool(v)
+        app.save_config()
+        self._toast_msg(f"Menú flotante automático: {'ACTIVADO' if v else 'DESACTIVADO'}")
 
     def _set_launcher_dark(self, v):
         play_sound("Enter & Back.wav")
@@ -3122,6 +3358,7 @@ class SwitchLauncherApp(App):
             "imported_apps": [],
             "hidden_apps": [],
             "sound_enabled": True,
+            "overlay_autostart": True,
         }
         try:
             with open(self._config_path(), "r", encoding="utf-8") as f:
@@ -3267,6 +3504,10 @@ class SwitchLauncherApp(App):
             _fs()
         except Exception:
             pass
+
+        # Menu flotante automatico al abrir la app (la 1ra vez pide el permiso de superposicion)
+        if not IS_PC and self.config_data.get("overlay_autostart", True):
+            Clock.schedule_once(lambda dt: request_and_start_overlay(), 1.5)
 
 
 if __name__ == "__main__":

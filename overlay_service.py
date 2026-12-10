@@ -7,6 +7,7 @@ Notas importantes:
   con vistas nativas de Android, y SIEMPRE en el hilo principal (Handler + Looper.getMainLooper()).
 - Colores ARGB como 0xCC0AB9E6 no entran en un int de Java (con signo): se convierten con argb().
 """
+import os
 import time
 import datetime
 import traceback
@@ -307,10 +308,80 @@ class OverlayManager:
             row.addView(b, lp)
         return row, lbl
 
-    def show_menu(self):
+    # ── juego abierto desde el launcher (archivo que escribe main.py) ─────
+    def _running_game(self):
+        try:
+            p = str(self.service.getFilesDir().getAbsolutePath()) + "/running_game.txt"
+            with open(p, "r", encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            if lines and lines[0].strip():
+                name = lines[1].strip() if len(lines) > 1 and lines[1].strip() else lines[0].strip()
+                return lines[0].strip(), name
+        except Exception:
+            pass
+        return None
+
+    def ask_close_game(self):
+        """Muestra el cartel de confirmacion dentro del mismo menu."""
+        self.hide_menu()
+        self.show_menu(confirm=True)
+
+    def close_game(self):
+        info = self._running_game()
+        if not info:
+            self.hide_menu()
+            return
+        pkg = info[0].split("/", 1)[0]
+        log("Cerrando juego: " + pkg)
+        self.return_to_launcher()  # el juego pasa a segundo plano
+
+        def kill():
+            try:
+                am = self.service.getSystemService(Context.ACTIVITY_SERVICE)
+                am.killBackgroundProcesses(pkg)
+            except Exception:
+                log_exc("kill")
+
+        def cleanup():
+            kill()  # segundo intento por si tardo en pasar a segundo plano
+            try:
+                os.remove(str(self.service.getFilesDir().getAbsolutePath()) + "/running_game.txt")
+            except Exception:
+                pass
+
+        self.post(kill, 900)
+        self.post(cleanup, 2500)
+
+    def _show_confirm_menu(self):
+        pad = self.dp(14)
+        info = self._running_game()
+        name = info[1] if info else ""
+
+        menu = LinearLayout(self.service)
+        menu.setOrientation(LinearLayout.VERTICAL)
+        menu.setBackground(self._rounded(0xF01A1A24, 16))
+        menu.setPadding(pad, pad, pad, pad)
+
+        def add(view, top=6, h=WRAP):
+            lp = LLParams(-1, h)
+            lp.setMargins(0, self.dp(top), 0, 0)
+            menu.addView(view, lp)
+
+        add(self._tv(u"\u00bfCerrar el juego?", 17.0, bold=True), 0)
+        add(self._tv(name, 14.0, color=0xFF0AB9E6), 8)
+        add(self._btn("Cerrar juego", self.close_game, bg=0xFF8A2A30), 14, self.dp(44))
+        add(self._btn("Cancelar", self.hide_menu, bg=0xFF2A2A38), 8, self.dp(44))
+        return menu
+
+    def show_menu(self, confirm=False):
         if self.menu_layout is not None:
             return
         pad = self.dp(14)
+
+        if confirm:
+            menu = self._show_confirm_menu()
+            self._attach_menu(menu)
+            return
 
         menu = LinearLayout(self.service)
         menu.setOrientation(LinearLayout.VERTICAL)
@@ -343,11 +414,27 @@ class OverlayManager:
         lp.setMargins(0, self.dp(12), 0, 0)
         menu.addView(home, lp)
 
+        row = LinearLayout(self.service)
+        row.setOrientation(LinearLayout.HORIZONTAL)
+        if self._running_game():
+            kg = self._btn("Cerrar juego", self.ask_close_game, bg=0xFF8A2A30)
+            lp = LLParams(0, self.dp(44), 1.0)
+            lp.setMargins(0, 0, self.dp(4), 0)
+            row.addView(kg, lp)
         close = self._btn("Cerrar Overlay", self.stop_service, bg=0xFF3A1F24, fg=0xFFFF7777)
-        lp = LLParams(-1, self.dp(44))
+        lp = LLParams(0, self.dp(44), 1.0)
+        if self._running_game():
+            lp.setMargins(self.dp(4), 0, 0, 0)
+        row.addView(close, lp)
+        lp = LLParams(-1, WRAP)
         lp.setMargins(0, self.dp(8), 0, 0)
-        menu.addView(close, lp)
+        menu.addView(row, lp)
 
+        self._attach_menu(menu)
+        self.update_stats()
+        self.post(self._tick, 1000)
+
+    def _attach_menu(self, menu):
         # tocar fuera del menu lo cierra
         def on_menu_touch(v, ev):
             if ev.getAction() == 4:  # ACTION_OUTSIDE
@@ -374,8 +461,6 @@ class OverlayManager:
         self._place_menu(add_view=True)
         self.menu_visible = True
         log("Menu mostrado")
-        self.update_stats()
-        self.post(self._tick, 1000)
 
     def _place_menu(self, add_view=False):
         sw, sh = self._screen()
