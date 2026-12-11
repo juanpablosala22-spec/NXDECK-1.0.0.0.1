@@ -3394,89 +3394,10 @@ def open_url(url):
 # ── Caratulas ────────────────────────────────────────────────────────────────
 _COVER_TEX = {}
 _COVER_GRAD = {}
-_COVER_PENDING = set()
-_COVER_LOCK = threading.Lock()
-
-
-def _cover_name_key(value):
-    import unicodedata
-    value = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"[^a-z0-9]+", "", value.lower())
-
-
-def _download_eshop_cover(item):
-    """Busca el juego por nombre en Steam Store y guarda una carátula vertical en caché."""
-    name = str(item.get("name", "")).strip()
-    key = _eshop_slug(name)
-    try:
-        app = App.get_running_app()
-        cache_dir = os.path.join(app.user_data_dir, "covers") if app else os.path.join(APP_DIR, "assets", "covers")
-        os.makedirs(cache_dir, exist_ok=True)
-        dest = os.path.join(cache_dir, key + ".jpg")
-        if os.path.isfile(dest) and os.path.getsize(dest) > 2048:
-            return dest
-        from urllib.parse import urlencode
-        from difflib import SequenceMatcher
-        query = urlencode({"term": name, "l": "english", "cc": "US"})
-        req = urllib.request.Request("https://store.steampowered.com/api/storesearch/?" + query,
-                                     headers={"User-Agent": "NXDeck game cover lookup"})
-        with urllib.request.urlopen(req, timeout=10, context=_ssl_context()) as response:
-            payload = json.loads(response.read().decode("utf-8", "replace"))
-        results = payload.get("items") or []
-        if not results:
-            return None
-        wanted = _cover_name_key(name)
-        ranked = sorted(results, key=lambda x: SequenceMatcher(None, wanted, _cover_name_key(x.get("name"))).ratio(), reverse=True)
-        candidate = ranked[0]
-        score = SequenceMatcher(None, wanted, _cover_name_key(candidate.get("name"))).ratio()
-        if score < 0.72:
-            return None
-        appid = int(candidate["id"])
-        image_urls = [f"https://cdn.akamai.steamstatic.com/steam/apps/{appid}/library_600x900.jpg",
-                      f"https://cdn.akamai.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg"]
-        for image_url in image_urls:
-            try:
-                image_req = urllib.request.Request(image_url, headers={"User-Agent": "Mozilla/5.0 NXDeck"})
-                with urllib.request.urlopen(image_req, timeout=12, context=_ssl_context()) as response:
-                    data = response.read()
-                if len(data) < 2048 or not (data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG")):
-                    continue
-                with open(dest, "wb") as output:
-                    output.write(data)
-                return dest
-            except Exception:
-                continue
-    except Exception as exc:
-        print(f"NXDeck: no se pudo descargar carátula de {name}: {exc}")
-    return None
-
-
-def _request_eshop_cover(item):
-    """Descarga en segundo plano para no congelar la navegación de la eShop."""
-    key = _eshop_slug(item.get("name", ""))
-    with _COVER_LOCK:
-        if key in _COVER_PENDING:
-            return
-        _COVER_PENDING.add(key)
-    def worker():
-        path = _download_eshop_cover(item)
-        def finish(_dt):
-            with _COVER_LOCK:
-                _COVER_PENDING.discard(key)
-            _COVER_TEX.pop(key, None)
-            if path:
-                try:
-                    screen = App.get_running_app().root.get_screen("eshop")
-                    if screen.manager and screen.manager.current == "eshop":
-                        screen._populate(keep_sel=True)
-                except Exception:
-                    pass
-        Clock.schedule_once(finish, 0)
-    threading.Thread(target=worker, daemon=True).start()
 
 
 def _eshop_cover_texture(item):
-    """Carga una carátula local o solicita automáticamente una búsqueda por nombre."""
+    """Caratula real si existe: <datos de la app>/covers/<slug>.jpg|png o assets/covers/<slug>.jpg|png."""
     key = _eshop_slug(item["name"])
     if key in _COVER_TEX:
         return _COVER_TEX[key]
@@ -3488,12 +3409,12 @@ def _eshop_cover_texture(item):
     except Exception:
         pass
     tex = None
-    for directory in dirs:
+    for d in dirs:
         for ext in (".jpg", ".jpeg", ".png"):
-            path = os.path.join(directory, key + ext)
-            if os.path.exists(path):
+            p = os.path.join(d, key + ext)
+            if os.path.exists(p):
                 try:
-                    tex = CoreImage(path).texture
+                    tex = CoreImage(p).texture
                 except Exception:
                     tex = None
                 if tex is not None:
@@ -3501,8 +3422,6 @@ def _eshop_cover_texture(item):
         if tex is not None:
             break
     _COVER_TEX[key] = tex
-    if tex is None:
-        _request_eshop_cover(item)
     return tex
 
 
@@ -4244,7 +4163,7 @@ class ImportAppsScreen(Screen):
         bottom = BoxLayout(orientation="horizontal", size_hint=(0.88, None), height=dp(46),
                            spacing=dp(8), pos_hint={"center_x": 0.5, "y": 0.05})
         self._pkg_input = TextInput(
-            hint_text="Buscar por paquete (ej: com.limelight)", multiline=False,
+            hint_text="Paquete manual (ej: com.limelight)", multiline=False,
             write_tab=False, font_size=dp(14), padding=[dp(10), dp(12)],
         )
         self._pkg_input.bind(on_text_validate=lambda *a: self._add_manual())
@@ -4336,16 +4255,10 @@ class ImportAppsScreen(Screen):
             row.bind(pos=lambda inst, val, r=bg_rect: setattr(r, "pos", val),
                      size=lambda inst, val, r=bg_rect: setattr(r, "size", val))
 
-            title_box = BoxLayout(orientation="vertical", spacing=dp(1))
             lbl = Label(text=app_item["name"], font_size=dp(15), color=TEXT_MAIN,
-                        halign="left", valign="bottom")
+                        halign="left", valign="middle")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-            pkg_lbl = Label(text=_pkg_base(app_item.get("pkg", "")), font_size=dp(10),
-                            color=TEXT_SUB, halign="left", valign="top")
-            pkg_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-            title_box.add_widget(lbl)
-            title_box.add_widget(pkg_lbl)
-            row.add_widget(title_box)
+            row.add_widget(lbl)
 
             status_btn = Button(
                 size_hint=(None, 1), width=dp(135), background_normal="", color=WHITE, bold=True,
@@ -4408,7 +4321,6 @@ class ImportAppsScreen(Screen):
         reload_home_screens(self.manager)
 
     def _add_manual(self):
-        # El paquete identifica internamente la app; el nombre visible es su label de Android.
         entry, err = resolve_package_entry(self._pkg_input.text)
         if err:
             play_sound("Error.wav")
