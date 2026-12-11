@@ -75,19 +75,8 @@ jobs:
             echo "::warning::Sin secret DEBUG_KEYSTORE_B64: la firma cambia en cada build y no se podra actualizar encima."
           fi
 
-      - name: Cache SDK/NDK (~/.buildozer)
-        uses: actions/cache@v4
-        with:
-          path: ~/.buildozer
-          key: buildozer-global-${{ hashFiles('buildozer.spec') }}
-          restore-keys: buildozer-global-
-
-      - name: Cache build del proyecto (.buildozer)
-        uses: actions/cache@v4
-        with:
-          path: .buildozer
-          key: buildozer-local-${{ hashFiles('buildozer.spec') }}
-          restore-keys: buildozer-local-
+      # CACHE DESACTIVADA TEMPORALMENTE PARA DIAGNOSTICAR EL ERROR DE HOSTPYTHON.
+      # Una vez que la compilacion limpia funcione, se pueden volver a habilitar.
 
       - name: Compilar APK debug
         run: buildozer -v android debug
