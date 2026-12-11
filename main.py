@@ -16,6 +16,8 @@ import urllib.request
 import urllib.error
 import threading
 import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 
 from kivy.app import App
 from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
@@ -68,7 +70,7 @@ _ANDROID_PKG_TEX_CACHE = {}
 
 CURRENT_VERSION = "0.5.0"  # el workflow la reemplaza con el tag al publicar (vX.Y.Z)
 # Texto que se muestra en Ajustes > Acerca de. Cambialo en cada version.
-WHATS_NEW = "Novedades: tarjetas más chicas (se ve el tiempo jugado), cartel para cerrar el juego con Start y menú flotante automático al abrir la app."
+WHATS_NEW = "Novedades: tamaño de tarjetas regulable (Ajustes > Pantalla), buscador por nombre al importar apps, buscador y carátulas automáticas en el eShop y 75 ports nuevos."
 GITHUB_OWNER = "juanpablosala22-spec"
 GITHUB_REPO = "NXDECK-1.0.0.0.1"
 
@@ -322,6 +324,12 @@ KNOWN_APPS = [
 
 def _pkg_base(p):
     return str(p or "").split("/", 1)[0]
+
+
+def _norm_text(s):
+    """Minusculas y sin acentos, para buscar 'pokemon' y encontrar 'Pokémon'."""
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", s.lower()).strip()
 
 
 def _make_app_entry(pkg, label, activity=""):
@@ -1453,6 +1461,10 @@ DOCK = [
 # COMPONENTES UI PRINCIPALES (GameTile & DockIcon)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Regulador de tamaño: 0 = tamaño actual (se ajusta solo a la pantalla), 1 = tamaño anterior (el más grande)
+TILE_SEL_MAX = dp(232)
+
+
 class GameTile(ButtonBehavior, Widget):
     selected = BooleanProperty(False)
     pulse_alpha = NumericProperty(1.0)
@@ -1920,7 +1932,13 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         # Tarjetas: se achican para que siempre quede lugar al titulo (nombre + horas jugadas)
         scroll_y = FOOTER_H + DOCK_H + dp(8)
         room = H - TOP_H - TITLE_H - dp(6) - scroll_y
-        sel = max(dp(96), min(dp(180), room - dp(36)))
+        auto = max(dp(96), min(dp(180), room - dp(36)))   # tamaño actual = mínimo del regulador
+        try:
+            t = float(_get_app_config().get("tile_scale", 0.0) or 0.0)
+        except Exception:
+            t = 0.0
+        t = max(0.0, min(1.0, t))
+        sel = auto + t * (max(TILE_SEL_MAX, auto) - auto)   # tamaño anterior = máximo del regulador
         self._apply_tile_size(sel)
         tile_area_h = sel + dp(36)
 
@@ -1964,6 +1982,11 @@ class HomeScreen(CloseGameDialogMixin, Screen):
         for t in self._gtiles:
             s = GameTile.SEL_SIZE if t.selected else GameTile.BASE_SIZE
             t.size = (s, s)
+
+    def apply_tile_scale(self):
+        """Se llama desde Ajustes cuando se mueve el regulador de tamaño de tarjetas."""
+        self._reflow()
+        self._update_games()
 
     def _redraw_avatar(self):
         self._avatar.canvas.clear()
@@ -3451,10 +3474,27 @@ def _cover_gradient(name):
 
 # ── Descarga de carátulas del mini eShop desde internet ─────────────────────
 _COVER_UA = f"NXDeck/{CURRENT_VERSION} (https://github.com/{GITHUB_OWNER}/{GITHUB_REPO})"
+_COVERS_AUTO_TRIED = False   # el eShop intenta bajar las que faltan una vez por sesión
 
 
-def _invalidate_cover_cache():
-    _COVER_TEX.clear()
+def _invalidate_cover_cache(slug=None):
+    if slug:
+        _COVER_TEX.pop(slug, None)
+    else:
+        _COVER_TEX.clear()
+
+
+def _covers_dir():
+    app = App.get_running_app()
+    return os.path.join(app.user_data_dir, "covers") if app else ""
+
+
+def _cover_file_exists(item, covers_dir=None):
+    d = covers_dir or _covers_dir()
+    if not d:
+        return False
+    key = _eshop_slug(item["name"])
+    return any(os.path.exists(os.path.join(d, key + ext)) for ext in (".jpg", ".jpeg", ".png"))
 
 
 def _clean_game_query(name, aggressive=False):
@@ -3477,6 +3517,12 @@ def _http_get_json(url, ctx, timeout=5):
     )
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def _http_get_text(url, ctx, timeout=7):
+    req = urllib.request.Request(url, headers={"User-Agent": _COVER_UA, "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return resp.read(1500000).decode("utf-8", errors="ignore")
 
 
 def _wiki_summary_image(title_query, lang, ctx):
@@ -3525,31 +3571,127 @@ def _commons_search_image(query, ctx):
     return None
 
 
-def _find_internet_cover_url(game_name, ctx):
-    """Busca carátula en Wikipedia y, si no aparece, usa respaldo de búsqueda más amplio."""
-    q_soft = _clean_game_query(game_name, aggressive=False)
-    q_hard = _clean_game_query(game_name, aggressive=True)
+def _steam_cover_urls(query, ctx):
+    """Arte vertical de Steam (600x900) si hay un juego con ese nombre; lista de URLs a probar."""
+    if not query:
+        return []
+    try:
+        data = _http_get_json(
+            "https://store.steampowered.com/api/storesearch/?cc=us&l=en&term=" + urllib.parse.quote(query),
+            ctx, timeout=6)
+    except Exception:
+        return []
+    want = _norm_text(query)
+    if not want:
+        return []
+    junk = ("soundtrack", "dlc", "demo", "artbook", "bundle", "playtest", " ost", "expansion")
+    cands = []
+    for it in (data.get("items") or [])[:8]:
+        nm = _norm_text(it.get("name"))
+        if it.get("id") and nm:
+            cands.append((int(it["id"]), nm))
+    pick = next((i for i, nm in cands if nm == want), None)          # 1) nombre exacto
+    if pick is None:                                                   # 2) empieza igual, pero sin DLC/banda sonora
+        pick = next((i for i, nm in cands
+                     if (nm.startswith(want) or want.startswith(nm)) and not any(j in " " + nm for j in junk)), None)
+    if pick is None:
+        return []
+    base = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{pick}/"
+    return [base + "library_600x900.jpg", base + "header.jpg"]
 
-    for cand in dict.fromkeys([q_soft, q_hard]):
+
+def _play_icon_url(play_url, ctx):
+    """Icono de la ficha de Google Play (para las versiones oficiales)."""
+    try:
+        pkg = (urllib.parse.parse_qs(urllib.parse.urlparse(play_url).query).get("id") or [""])[0]
+        if not pkg:
+            return None
+        html = _http_get_text("https://play.google.com/store/apps/details?id=" + urllib.parse.quote(pkg)
+                              + "&hl=en&gl=US", ctx)
+        m = (re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', html)
+             or re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', html))
+        if not m:
+            return None
+        u = m.group(1).replace("&amp;", "&")
+        if "googleusercontent.com" in u:
+            u = re.sub(r"=[^=/]*$", "=s512", u)   # sin -rw para que venga PNG/JPG y no WebP
+        return u
+    except Exception:
+        return None
+
+
+def _github_card_url(url):
+    m = re.match(r"https://github\.com/([^/]+)/([^/#?]+)", str(url or ""))
+    return f"https://opengraph.githubassets.com/1/{m.group(1)}/{m.group(2)}" if m else None
+
+
+def _cover_candidates(item, ctx):
+    """Genera URLs candidatas una a una (la primera que baje bien gana): Steam > Wikipedia > Play > GitHub > Commons."""
+    name = item["name"]
+    url = item.get("url", "")
+    qs = []
+    if item.get("q"):
+        qs.append(item["q"])
+    qs += [q for q in dict.fromkeys([_clean_game_query(name), _clean_game_query(name, aggressive=True)]) if q]
+    qs = list(dict.fromkeys(qs))
+
+    if "play.google.com" not in url or "details?id=" not in url:
+        for q in qs[:2]:
+            for u in _steam_cover_urls(q, ctx):
+                yield u
+    for q in qs:
         for lang in ("en", "es"):
-            url = _wiki_summary_image(cand, lang, ctx)
-            if url:
-                return url
+            u = _wiki_summary_image(q, lang, ctx)
+            if u:
+                yield u
+    if "details?id=" in url and "play.google.com" in url:
+        u = _play_icon_url(url, ctx)
+        if u:
+            yield u
+    u = _github_card_url(url)
+    if u:
+        yield u
+    for q in (f"{qs[0]} cover OR box art", f"{qs[-1]} video game"):
+        u = _commons_search_image(q, ctx)
+        if u:
+            yield u
 
-    for q in dict.fromkeys([
-        f"{q_soft} cover OR box art",
-        f"{q_hard} video game",
-        q_hard,
-    ]):
-        url = _commons_search_image(q, ctx)
-        if url:
-            return url
 
+def _sniff_image_ext(raw):
+    """Solo aceptamos JPG y PNG reales (se comprueba el contenido, no la extensión)."""
+    if raw[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
     return None
 
 
-def download_eshop_covers_from_web(on_progress=None, on_done=None):
-    """Descarga las carátulas de ESHOP_ITEMS desde internet en segundo plano."""
+def _download_cover(item, covers_dir, ctx):
+    """Devuelve 'have', 'ok' o 'fail'. No toca OpenGL: la textura se crea después, en el hilo principal."""
+    if _cover_file_exists(item, covers_dir):
+        return "have"
+    c_slug = _eshop_slug(item["name"])
+    for img_url in _cover_candidates(item, ctx):
+        try:
+            req = urllib.request.Request(img_url, headers={"User-Agent": _COVER_UA})
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+                raw = resp.read(8000000)
+            ext = _sniff_image_ext(raw)
+            if not ext or len(raw) < 1500:
+                continue
+            final_path = os.path.join(covers_dir, c_slug + ext)
+            tmp_path = final_path + ".tmp"
+            with open(tmp_path, "wb") as f:
+                f.write(raw)
+            os.replace(tmp_path, final_path)
+            return "ok"
+        except Exception:
+            continue
+    return "fail"
+
+
+def download_eshop_covers_from_web(on_progress=None, on_done=None, on_cover=None):
+    """Descarga las carátulas de ESHOP_ITEMS desde internet en segundo plano (4 a la vez)."""
     app = App.get_running_app()
     if not app:
         return
@@ -3558,6 +3700,9 @@ def download_eshop_covers_from_web(on_progress=None, on_done=None):
     os.makedirs(covers_dir, exist_ok=True)
     items = list(ESHOP_ITEMS)
     total = len(items)
+    state = {"done": 0, "ok": 0, "fail": 0}
+    lock = threading.Lock()
+    ctx = _ssl_context()
 
     def _prog(done, ok, fail, current_name):
         if on_progress:
@@ -3579,60 +3724,28 @@ def download_eshop_covers_from_web(on_progress=None, on_done=None):
         if on_done:
             Clock.schedule_once(lambda dt, o=ok, f=fail: on_done(o, f, total), 0)
 
-    def worker():
-        ok_count = 0
-        fail_count = 0
-        ctx = _ssl_context()
-
+    def one(item):
         try:
-            for idx, item in enumerate(items, start=1):
-                c_slug = _eshop_slug(item["name"])
-                _prog(idx - 1, ok_count, fail_count, item["name"])
+            res = _download_cover(item, covers_dir, ctx)
+        except Exception:
+            res = "fail"
+        with lock:
+            state["done"] += 1
+            state["ok" if res in ("ok", "have") else "fail"] += 1
+            d, o, f = state["done"], state["ok"], state["fail"]
+        if res == "ok" and on_cover:
+            Clock.schedule_once(lambda dt, it=item: on_cover(it), 0)
+        _prog(d, o, f, item["name"])
 
-                if any(os.path.exists(os.path.join(covers_dir, c_slug + ext)) for ext in (".jpg", ".jpeg", ".png")):
-                    ok_count += 1
-                    continue
-
-                img_url = _find_internet_cover_url(item["name"], ctx)
-                if not img_url:
-                    fail_count += 1
-                    continue
-
-                try:
-                    req = urllib.request.Request(
-                        img_url,
-                        headers={"User-Agent": _COVER_UA},
-                    )
-                    with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
-                        ctype = (resp.headers.get("Content-Type") or "").lower()
-                        raw = resp.read()
-
-                    if not raw or len(raw) < 512:
-                        fail_count += 1
-                        continue
-
-                    ext = ".png" if ("png" in ctype or img_url.lower().split("?")[0].endswith(".png")) else ".jpg"
-                    final_path = os.path.join(covers_dir, c_slug + ext)
-                    tmp_path = final_path + ".tmp"
-                    with open(tmp_path, "wb") as f:
-                        f.write(raw)
-
-                    tex = CoreImage(tmp_path).texture
-                    if tex is None:
-                        try:
-                            os.remove(tmp_path)
-                        except Exception:
-                            pass
-                        fail_count += 1
-                        continue
-
-                    os.replace(tmp_path, final_path)
-                    ok_count += 1
-                except Exception:
-                    fail_count += 1
+    def worker():
+        try:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                list(ex.map(one, items))
         finally:
-            _prog(total, ok_count, fail_count, "")
-            _done(ok_count, fail_count)
+            with lock:
+                o, f = state["ok"], state["fail"]
+            _prog(total, o, f, "")
+            _done(o, f)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -3658,12 +3771,22 @@ class EshopCover(ButtonBehavior, Widget):
         w, h = self.size
         pad = dp(6)
         tex = _eshop_cover_texture(self.item)
+        boxart = False
         with self.canvas.before:
             Color(0, 0, 0, 0.22)
             RoundedRectangle(pos=(x + dp(2), y - dp(3)), size=(w, h), radius=[dp(6)])
             Color(1, 1, 1, 1)
-            if tex is not None:
+            boxart = tex is not None and (tex.size[0] / float(tex.size[1])) < 0.95   # vertical: ocupa toda la tarjeta
+            if boxart:
                 RoundedRectangle(texture=_cover_region(tex, w / float(h)), pos=self.pos, size=self.size, radius=[dp(6)])
+            elif tex is not None:
+                # icono cuadrado o imagen ancha: se muestra entera sobre un fondo de color
+                RoundedRectangle(texture=_cover_gradient(self.item["name"]), pos=self.pos, size=self.size, radius=[dp(6)])
+                tw, th = tex.size
+                k = min((w - pad * 2) / float(tw), (h * 0.62) / float(th))
+                iw, ih = tw * k, th * k
+                Color(1, 1, 1, 1)
+                Rectangle(texture=tex, pos=(x + (w - iw) / 2.0, y + h * 0.60 - ih / 2.0), size=(iw, ih))
             else:
                 RoundedRectangle(texture=_cover_gradient(self.item["name"]), pos=self.pos, size=self.size, radius=[dp(6)])
                 Color(1, 1, 1, 0.10)
@@ -3681,10 +3804,17 @@ class EshopCover(ButtonBehavior, Widget):
                 RoundedRectangle(pos=(x - dp(6), y - dp(6)), size=(w + dp(12), h + dp(12)), radius=[dp(10)])
                 Color(*SEL_CYAN)
                 Line(rounded_rectangle=[x - dp(4), y - dp(4), w + dp(8), h + dp(8), dp(8)], width=dp(3))
-        self._title.size = (w - pad * 2, h * 0.55)
+        if tex is None:
+            self._title.font_size = dp(13)
+            self._title.size = (w - pad * 2, h * 0.55)
+            self._title.pos = (x + pad, y + h * 0.28)
+        else:
+            self._title.font_size = dp(10)
+            self._title.size = (w - pad * 2, h * 0.20)
+            self._title.pos = (x + pad, y + dp(21))
+        self._title.max_lines = 2
         self._title.text_size = self._title.size
-        self._title.pos = (x + pad, y + h * 0.28)
-        self._title.opacity = 0 if tex is not None else 1
+        self._title.opacity = 0 if boxart else 1
         self._store.size = (w - dp(28), dp(20))
         self._store.text_size = self._store.size
         self._store.pos = (x + pad, y)
@@ -4063,30 +4193,40 @@ class _GridScreen(Screen):
             self._populate(keep_sel=True)
 
 
+def _eshop_matches(item, q):
+    """q ya viene normalizado (sin acentos, minúsculas). Cada palabra debe aparecer en nombre, tienda o requisito."""
+    if not q:
+        return True
+    kind = "oficial google play" if item["kind"] == KIND_OFFICIAL else "comunitario port github"
+    hay = _norm_text(" ".join([item["name"], _eshop_store(item["url"]), item["req"], kind]))
+    return all(tok in hay for tok in q.split())
+
+
 class EshopScreen(_GridScreen):
     TITLE = "eShop"
     CELL_DP = 128
     CELL_ASPECT = 1.30
     EMPTY_TEXT = "El catálogo está vacío"
-    HINT = "(A) Abrir enlace    (LB/RB) Filtrar    (B) Volver"
+    HINT = "(A) Abrir enlace    (LB/RB) Filtrar    (B) Volver    ·    Tocá el buscador para escribir"
     FILTERS = [("all", "Todos"), ("comunitario", "Comunitarios"), ("oficial", "Oficiales")]
 
     def __init__(self, **kwargs):
         self._filter = "all"
+        self._query = ""
         self._tabs = {}
         super().__init__(**kwargs)
         for key, label in self.FILTERS:
-            b = Button(text=label, bold=True, font_size=dp(13), size_hint=(None, 1), width=dp(124),
+            b = Button(text=label, bold=True, font_size=dp(12), size_hint=(None, 1), width=dp(104),
                        background_normal="", background_color=(0, 0, 0, 0))
             b.bind(on_release=lambda btn, k=key: self._set_filter(k))
             self._head_extra.add_widget(b)
             self._tabs[key] = b
         self._btn_dl = Button(
-            text="Descargar carátulas",
+            text="Bajar carátulas",
             bold=True,
             font_size=dp(12),
             size_hint=(None, 1),
-            width=dp(165),
+            width=dp(140),
             background_normal="",
             background_color=NGRN,
             color=WHITE,
@@ -4094,8 +4234,58 @@ class EshopScreen(_GridScreen):
         self._btn_dl.bind(on_release=lambda *a: self._start_cover_download())
         self._head_extra.add_widget(self._btn_dl)
         self._head_extra.add_widget(Widget())
+
+        # Buscador (fila propia debajo del encabezado)
+        row = BoxLayout(orientation="horizontal", size_hint=(1, None), height=dp(46),
+                        padding=[dp(24), dp(2), dp(24), dp(4)], spacing=dp(8))
+        self._search = TextInput(
+            hint_text="Buscar juego, motor, consola o tienda…", multiline=False, write_tab=False,
+            font_size=dp(14), padding=[dp(12), dp(11)], size_hint=(1, 1),
+        )
+        self._search.bind(text=self._on_search_text)
+        self._search.bind(on_text_validate=self._on_search_validate)
+        row.add_widget(self._search)
+        btn_clear = Button(text="Borrar", size_hint=(None, 1), width=dp(84), bold=True, font_size=dp(12),
+                           background_normal="", background_color=(0, 0, 0, 0.18), color=TEXT_MAIN)
+        btn_clear.bind(on_release=lambda *a: self._clear_search())
+        row.add_widget(btn_clear)
+        self._search_row = row
+        self._col.add_widget(row, index=2)   # entre el encabezado y la grilla
         self._paint_tabs()
 
+    # ── buscador ─────────────────────────────────────────────────────────
+    def _on_search_text(self, *a):
+        Clock.unschedule(self._apply_search)
+        Clock.schedule_once(self._apply_search, 0.2)
+
+    def _apply_search(self, dt=0):
+        self._query = _norm_text(self._search.text)
+        self._populate()
+        try:
+            self._scroll.scroll_y = 1
+        except Exception:
+            pass
+
+    def _on_search_validate(self, *a):
+        self._search.focus = False
+        self._apply_search()
+
+    def _clear_search(self):
+        play_sound("Enter & Back.wav")
+        self._search.text = ""
+        self._search.focus = False
+        self._apply_search()
+
+    def _key(self, window, key, scancode, codepoint, modifier):
+        s = getattr(self, "_search", None)
+        if s is not None and s.focus:
+            if self._active() and key == 27:
+                s.focus = False
+                return True
+            return False   # mientras se escribe, las teclas son del buscador
+        return super()._key(window, key, scancode, codepoint, modifier)
+
+    # ── tabs / contenido ─────────────────────────────────────────────────
     def _paint_tabs(self):
         for key, b in self._tabs.items():
             on = (key == self._filter)
@@ -4107,15 +4297,20 @@ class EshopScreen(_GridScreen):
         self._paint_tabs()
 
     def get_items(self):
-        return [i for i in ESHOP_ITEMS if self._filter == "all" or i["kind"] == self._filter]
+        return [i for i in ESHOP_ITEMS
+                if (self._filter == "all" or i["kind"] == self._filter) and _eshop_matches(i, self._query)]
+
+    def _populate(self, keep_sel=False):
+        self.EMPTY_TEXT = (f"Sin resultados para \"{self._search.text.strip()}\"" if self._query
+                           else "El catálogo está vacío")
+        super()._populate(keep_sel)
+        self._title.text = f"eShop · {len(self._items)}"
 
     def make_cell(self, item, w, h):
         return EshopCover(item, size=(w, h))
 
     def on_select(self, item):
-        self._info1.text = item["name"]
         kind = "Port comunitario" if item["kind"] == KIND_COMMUNITY else "Versión oficial"
-        mark = "●  " if _eshop_needs(item) else ""
         self._info2.text = f"{kind}  ·  {_eshop_store(item['url'])}  ·  {item['req']}"
         self._info1.text = item["name"] + ("   (necesita archivos del juego)" if _eshop_needs(item) else "")
 
@@ -4142,6 +4337,15 @@ class EshopScreen(_GridScreen):
             i = keys.index(self._filter) + (1 if kind == "rb" else -1)
             self._set_filter(keys[i % len(keys)])
 
+    # ── carátulas ────────────────────────────────────────────────────────
+    def _cover_arrived(self, item):
+        """Llegó una carátula: se refresca solo esa tarjeta (así van apareciendo mientras baja)."""
+        _invalidate_cover_cache(_eshop_slug(item["name"]))
+        for c in self._cells:
+            if getattr(c, "item", None) is item:
+                c._redraw()
+                break
+
     def _start_cover_download(self):
         if getattr(self, "_downloading_covers", False):
             return
@@ -4154,43 +4358,43 @@ class EshopScreen(_GridScreen):
         def on_prog(done, total, ok, fail, current_name):
             if self._active():
                 cur = f" · {current_name}" if current_name else ""
-                self._info2.text = f"Progreso: {done}/{total} · Guardadas: {ok} · Sin imagen: {fail}{cur}"
+                self._info2.text = f"Carátulas: {done}/{total} · Listas: {ok} · Sin imagen: {fail}{cur}"
 
         def on_done(ok, fail, total):
             self._downloading_covers = False
             self._btn_dl.disabled = False
-            self._btn_dl.text = "Descargar carátulas"
+            self._btn_dl.text = "Bajar carátulas"
             if self._active():
-                self._info2.text = f"Finalizado: {ok}/{total} carátulas listas ({fail} sin coincidencia)."
+                self._info2.text = f"Carátulas: {ok}/{total} listas ({fail} sin coincidencia)."
                 Clock.schedule_once(self._restore_info, 4.0)
 
-        download_eshop_covers_from_web(on_progress=on_prog, on_done=on_done)
+        download_eshop_covers_from_web(on_progress=on_prog, on_done=on_done, on_cover=self._cover_arrived)
 
-    def _start_cover_download(self):
-        if getattr(self, "_downloading_covers", False):
+    def _auto_covers(self, dt=0):
+        """Una vez por sesión, baja solas las carátulas que falten."""
+        global _COVERS_AUTO_TRIED
+        if _COVERS_AUTO_TRIED or not self._active():
             return
-        self._downloading_covers = True
-        self._btn_dl.disabled = True
-        self._btn_dl.text = "Bajando..."
-        Clock.unschedule(self._restore_info)
-        self._info2.text = f"Buscando carátulas en internet (0/{len(ESHOP_ITEMS)})..."
-
-        def on_prog(done, total, ok, fail, current_name):
-            cur = f" · {current_name}" if current_name else ""
-            self._info2.text = f"Progreso: {done}/{total} · Guardadas: {ok} · Sin imagen: {fail}{cur}"
-
-        def on_done(ok, fail, total):
-            self._downloading_covers = False
-            self._btn_dl.disabled = False
-            self._btn_dl.text = "Descargar carátulas"
-            self._info2.text = f"Finalizado: {ok}/{total} carátulas listas ({fail} sin coincidencia)."
-            Clock.schedule_once(self._restore_info, 4.0)
-
-        download_eshop_covers_from_web(on_progress=on_prog, on_done=on_done)
+        _COVERS_AUTO_TRIED = True
+        try:
+            d = _covers_dir()
+            if d and any(not _cover_file_exists(i, d) for i in ESHOP_ITEMS):
+                self._start_cover_download()
+        except Exception as e:
+            print(f"Auto carátulas: {e}")
 
     def on_enter(self):
         super().on_enter()
         self._paint_tabs()
+        if not _COVERS_AUTO_TRIED:
+            Clock.schedule_once(self._auto_covers, 0.8)
+
+    def on_leave(self):
+        try:
+            self._search.focus = False
+        except Exception:
+            pass
+        super().on_leave()
 
 
 class AppDrawerScreen(_GridScreen):
@@ -4366,6 +4570,7 @@ class ImportAppsScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._installed = []
+        self._view = []          # lo que se ve en la lista (instaladas filtradas por el buscador)
         self._selected_idx = 0
         self._rows = []
         self._scan_id = 0
@@ -4411,10 +4616,11 @@ class ImportAppsScreen(Screen):
         bottom = BoxLayout(orientation="horizontal", size_hint=(0.88, None), height=dp(46),
                            spacing=dp(8), pos_hint={"center_x": 0.5, "y": 0.05})
         self._pkg_input = TextInput(
-            hint_text="Paquete manual (ej: com.limelight)", multiline=False,
+            hint_text="Buscar por nombre (ej: Moonlight) o paquete (ej: com.limelight)", multiline=False,
             write_tab=False, font_size=dp(14), padding=[dp(10), dp(12)],
         )
         self._pkg_input.bind(on_text_validate=lambda *a: self._add_manual())
+        self._pkg_input.bind(text=self._on_query)
         bottom.add_widget(self._pkg_input)
 
         btn_add = Button(text="+ Añadir", size_hint=(None, 1), width=dp(110),
@@ -4478,7 +4684,7 @@ class ImportAppsScreen(Screen):
         self._installed = list(apps) + extras
         self._selected_idx = 0
         if apps:
-            self._info.text = f"{len(apps)} aplicaciones encontradas. Elegi las que querés ver en el menú."
+            self._info.text = f"{len(apps)} aplicaciones encontradas. Buscá por nombre abajo o elegí las que querés ver en el menú."
         else:
             self._info.text = ("No se encontraron aplicaciones.  " + " | ".join(diag))[:260]
         self._populate()
@@ -4488,12 +4694,44 @@ class ImportAppsScreen(Screen):
         cfg = _get_app_config()
         return {_pkg_base(x.get("pkg")) for x in (cfg.get("imported_apps") or [])}
 
+    @staticmethod
+    def _matches(app_item, q):
+        """q ya viene normalizado. Cada palabra tiene que estar en el nombre o en el paquete."""
+        if not q:
+            return True
+        hay = _norm_text(app_item.get("name", "")) + " " + _norm_text(_pkg_base(app_item.get("pkg")))
+        return all(tok in hay for tok in q.split())
+
+    def _on_query(self, *a):
+        Clock.unschedule(self._apply_query)
+        Clock.schedule_once(self._apply_query, 0.15)
+
+    def _apply_query(self, dt=0):
+        self._selected_idx = 0
+        self._populate()
+        raw = (self._pkg_input.text or "").strip()
+        if raw:
+            n = len(self._view)
+            if n:
+                self._info.text = f"{n} resultado(s) para \"{raw}\". Enter o + Añadir suma la primera."
+            else:
+                self._info.text = "Sin resultados. Si escribís el paquete completo (ej: com.limelight) y está instalada, tocá + Añadir."
+        elif self._installed:
+            self._info.text = f"{len(self._installed)} aplicaciones. Buscá por nombre abajo o elegí las que querés ver en el menú."
+        try:
+            self._scroll.scroll_y = 1
+        except Exception:
+            pass
+
     def _populate(self):
         self._list_box.clear_widgets()
         self._rows = []
         imported = self._imported_bases()
+        q = _norm_text(self._pkg_input.text)
+        self._view = [a for a in self._installed if self._matches(a, q)]
+        self._selected_idx = max(0, min(self._selected_idx, len(self._view) - 1))
 
-        for idx, app_item in enumerate(self._installed):
+        for idx, app_item in enumerate(self._view):
             is_added = _pkg_base(app_item["pkg"]) in imported
             row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(52),
                             padding=[dp(14), dp(6)], spacing=dp(12))
@@ -4504,7 +4742,7 @@ class ImportAppsScreen(Screen):
                      size=lambda inst, val, r=bg_rect: setattr(r, "size", val))
 
             lbl = Label(text=app_item["name"], font_size=dp(15), color=TEXT_MAIN,
-                        halign="left", valign="middle")
+                        halign="left", valign="middle", shorten=True, shorten_from="right")
             lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
             row.add_widget(lbl)
 
@@ -4540,16 +4778,31 @@ class ImportAppsScreen(Screen):
             Clock.schedule_once(lambda dt: self._scroll.scroll_to(row, padding=dp(12), animate=False), 0)
 
     def _move(self, delta):
-        if not self._installed:
+        if not self._view:
             return
         play_sound("moverse entre tarjetas.wav")
         self._select(self._selected_idx + delta)
 
     # ── añadir / quitar ───────────────────────────────────────────────────
+    def _import_entry(self, entry):
+        """Suma la app al menú. Devuelve False si ya estaba."""
+        app = App.get_running_app()
+        if not app:
+            return False
+        base = _pkg_base(entry["pkg"])
+        imported = list(app.config_data.get("imported_apps") or [])
+        if any(_pkg_base(x.get("pkg")) == base for x in imported):
+            return False
+        imported.append(dict(entry))
+        app.config_data["imported_apps"] = imported
+        app.save_config()
+        reload_home_screens(self.manager)
+        return True
+
     def _toggle_app(self, idx):
-        if idx < 0 or idx >= len(self._installed):
+        if idx < 0 or idx >= len(self._view):
             return
-        item = self._installed[idx]
+        item = self._view[idx]
         app = App.get_running_app()
         if not app:
             return
@@ -4569,27 +4822,43 @@ class ImportAppsScreen(Screen):
         reload_home_screens(self.manager)
 
     def _add_manual(self):
-        entry, err = resolve_package_entry(self._pkg_input.text)
-        if err:
+        """Enter / + Añadir: suma la primera coincidencia por nombre o paquete.
+        Si no hay coincidencias y lo escrito parece un paquete, lo valida directo en el sistema."""
+        text = (self._pkg_input.text or "").strip()
+        if not text:
             play_sound("Error.wav")
-            self._info.text = err
+            self._info.text = "Escribí el nombre de la app (ej: Moonlight) o su paquete (ej: com.limelight)"
             return
-        app = App.get_running_app()
-        if not app:
+        q = _norm_text(text)
+        entry = None
+        if self._view:
+            # primero una coincidencia exacta (nombre o paquete); si no, la primera de la lista
+            for a in self._view:
+                if _norm_text(a.get("name")) == q or _pkg_base(a.get("pkg")).lower() == text.lower():
+                    entry = a
+                    break
+            if entry is None:
+                entry = self._view[0]
+        elif "." in text and " " not in text:
+            entry, err = resolve_package_entry(text)
+            if err:
+                play_sound("Error.wav")
+                self._info.text = err
+                return
+        else:
+            play_sound("Error.wav")
+            self._info.text = f"No hay ninguna app instalada que se llame \"{text}\""
             return
-        base = _pkg_base(entry["pkg"])
-        imported = list(app.config_data.get("imported_apps") or [])
-        if not any(_pkg_base(x.get("pkg")) == base for x in imported):
-            imported.append(entry)
-            app.config_data["imported_apps"] = imported
-            app.save_config()
+
+        added = self._import_entry(entry)
+        if not any(_pkg_base(x["pkg"]) == _pkg_base(entry["pkg"]) for x in self._installed):
+            self._installed.append(entry)
+            self._installed.sort(key=lambda x: str(x.get("name", "")).lower())
         self._pkg_input.text = ""
         self._pkg_input.focus = False
-        if not any(_pkg_base(x["pkg"]) == base for x in self._installed):
-            self._installed.append(entry)
+        self._selected_idx = 0
         self._populate()
-        self._info.text = f"{entry['name']}: añadida al menú"
-        reload_home_screens(self.manager)
+        self._info.text = f"{entry['name']}: {'añadida al menú' if added else 'ya estaba en el menú'}"
 
     # ── entrada de teclado / mando ────────────────────────────────────────
     def _key(self, window, key, scancode, codepoint, modifier):
@@ -4875,6 +5144,10 @@ class SettingsScreen(Screen):
                 if cfg.get("xmb_bg"):
                     row_button("Quitar imagen de fondo", lambda: self._clear_xmb_bg())
             
+            if not is_xmb:
+                row_slider("Tamaño de las tarjetas  (izquierda: actual · derecha: el anterior, más grande)",
+                           float(cfg.get("tile_scale", 0.0)), self._set_tile_scale)
+
             def _br(v):
                 app = App.get_running_app()
                 if app:
@@ -5000,6 +5273,24 @@ class SettingsScreen(Screen):
         app.config_data["overlay_autostart"] = bool(v)
         app.save_config()
         self._toast_msg(f"Menú flotante automático: {'ACTIVADO' if v else 'DESACTIVADO'}")
+
+    def _set_tile_scale(self, v):
+        app = App.get_running_app()
+        if not app:
+            return
+        app.config_data["tile_scale"] = max(0.0, min(1.0, float(v)))
+        Clock.unschedule(self._save_tile_scale)
+        Clock.schedule_once(self._save_tile_scale, 0.6)
+        try:
+            if self.manager and self.manager.has_screen("home"):
+                self.manager.get_screen("home").apply_tile_scale()
+        except Exception as e:
+            print(f"Error cambiando tamaño de tarjetas: {e}")
+
+    def _save_tile_scale(self, dt=0):
+        app = App.get_running_app()
+        if app:
+            app.save_config()
 
     # ── tema XMB ──────────────────────────────────────────────────────────
     def _after_xmb_change(self):
@@ -5604,6 +5895,7 @@ class SwitchLauncherApp(App):
             "xmb_color": "auto",
             "xmb_waves": True,
             "xmb_bg": "",
+            "tile_scale": 0.0,
         }
         try:
             with open(self._config_path(), "r", encoding="utf-8") as f:
