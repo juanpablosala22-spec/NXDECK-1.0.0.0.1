@@ -12,7 +12,6 @@ concurrency:
 
 jobs:
   build:
-    # 22.04 a proposito: libtinfo5 ya no existe en ubuntu-latest (24.04)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
 
@@ -55,8 +54,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .buildozer
-          key: buildozer-local-${{ hashFiles('buildozer.spec', '*.xml') }}
-          restore-keys: buildozer-local-
+          key: buildozer-local-v2-${{ hashFiles('buildozer.spec') }}
+          restore-keys: buildozer-local-v2-
 
       - name: Compilar APK debug
         run: buildozer -v android debug
@@ -67,4 +66,3 @@ jobs:
           name: NXDeck-debug-apk
           path: bin/*.apk
           if-no-files-found: error
-s
