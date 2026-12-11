@@ -11,6 +11,7 @@ import webbrowser
 import math
 import shutil
 import json
+import urllib.parse
 import urllib.request
 import urllib.error
 import threading
@@ -3447,6 +3448,195 @@ def _cover_gradient(name):
     return tex
 
 
+
+# ── Descarga de carátulas del mini eShop desde internet ─────────────────────
+_COVER_UA = f"NXDeck/{CURRENT_VERSION} (https://github.com/{GITHUB_OWNER}/{GITHUB_REPO})"
+
+
+def _invalidate_cover_cache():
+    _COVER_TEX.clear()
+
+
+def _clean_game_query(name, aggressive=False):
+    """Limpia etiquetas de port/plataforma para mejorar la búsqueda."""
+    s = re.sub(r"\([^)]*\)", "", str(name or ""))
+    if aggressive:
+        s = re.split(r"\s+—\s+|\s+–\s+|\s+/\s+|:|\s+-\s+", s)[0]
+    else:
+        s = re.split(r"\s+—\s+|\s+/\s+", s)[0]
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _http_get_json(url, ctx, timeout=5):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _COVER_UA,
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def _wiki_summary_image(title_query, lang, ctx):
+    if not title_query:
+        return None
+    try:
+        api_url = (
+            f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/"
+            + urllib.parse.quote(title_query.replace(" ", "_"))
+        )
+        data = _http_get_json(api_url, ctx, timeout=5)
+        thumb = (data.get("thumbnail") or {}).get("source") or (data.get("originalimage") or {}).get("source")
+        return thumb or None
+    except Exception:
+        return None
+
+
+def _commons_search_image(query, ctx):
+    if not query:
+        return None
+    try:
+        search_url = (
+            "https://commons.wikimedia.org/w/api.php?action=query&list=search&srnamespace=6"
+            "&format=json&srlimit=1&srsearch=" + urllib.parse.quote(query)
+        )
+        sdata = _http_get_json(search_url, ctx, timeout=5)
+        hits = ((sdata.get("query") or {}).get("search")) or []
+        if not hits:
+            return None
+        title = hits[0].get("title")
+        if not title:
+            return None
+
+        info_url = (
+            "https://commons.wikimedia.org/w/api.php?action=query&prop=imageinfo&iiprop=url"
+            "&format=json&titles=" + urllib.parse.quote(title)
+        )
+        idata = _http_get_json(info_url, ctx, timeout=5)
+        pages = ((idata.get("query") or {}).get("pages")) or {}
+        for _, p in pages.items():
+            ii = p.get("imageinfo") or []
+            if ii and ii[0].get("url"):
+                return ii[0]["url"]
+    except Exception:
+        pass
+    return None
+
+
+def _find_internet_cover_url(game_name, ctx):
+    """Busca carátula en Wikipedia y, si no aparece, usa respaldo de búsqueda más amplio."""
+    q_soft = _clean_game_query(game_name, aggressive=False)
+    q_hard = _clean_game_query(game_name, aggressive=True)
+
+    for cand in dict.fromkeys([q_soft, q_hard]):
+        for lang in ("en", "es"):
+            url = _wiki_summary_image(cand, lang, ctx)
+            if url:
+                return url
+
+    for q in dict.fromkeys([
+        f"{q_soft} cover OR box art",
+        f"{q_hard} video game",
+        q_hard,
+    ]):
+        url = _commons_search_image(q, ctx)
+        if url:
+            return url
+
+    return None
+
+
+def download_eshop_covers_from_web(on_progress=None, on_done=None):
+    """Descarga las carátulas de ESHOP_ITEMS desde internet en segundo plano."""
+    app = App.get_running_app()
+    if not app:
+        return
+
+    covers_dir = os.path.join(app.user_data_dir, "covers")
+    os.makedirs(covers_dir, exist_ok=True)
+    items = list(ESHOP_ITEMS)
+    total = len(items)
+
+    def _prog(done, ok, fail, current_name):
+        if on_progress:
+            Clock.schedule_once(
+                lambda dt, d=done, o=ok, f=fail, nm=current_name: on_progress(d, total, o, f, nm),
+                0,
+            )
+
+    def _done(ok, fail):
+        _invalidate_cover_cache()
+        try:
+            sm = app.root
+            if sm and sm.has_screen("eshop"):
+                es = sm.get_screen("eshop")
+                if es._active():
+                    es._populate(keep_sel=True)
+        except Exception:
+            pass
+        if on_done:
+            Clock.schedule_once(lambda dt, o=ok, f=fail: on_done(o, f, total), 0)
+
+    def worker():
+        ok_count = 0
+        fail_count = 0
+        ctx = _ssl_context()
+
+        try:
+            for idx, item in enumerate(items, start=1):
+                c_slug = _eshop_slug(item["name"])
+                _prog(idx - 1, ok_count, fail_count, item["name"])
+
+                if any(os.path.exists(os.path.join(covers_dir, c_slug + ext)) for ext in (".jpg", ".jpeg", ".png")):
+                    ok_count += 1
+                    continue
+
+                img_url = _find_internet_cover_url(item["name"], ctx)
+                if not img_url:
+                    fail_count += 1
+                    continue
+
+                try:
+                    req = urllib.request.Request(
+                        img_url,
+                        headers={"User-Agent": _COVER_UA},
+                    )
+                    with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        raw = resp.read()
+
+                    if not raw or len(raw) < 512:
+                        fail_count += 1
+                        continue
+
+                    ext = ".png" if ("png" in ctype or img_url.lower().split("?")[0].endswith(".png")) else ".jpg"
+                    final_path = os.path.join(covers_dir, c_slug + ext)
+                    tmp_path = final_path + ".tmp"
+                    with open(tmp_path, "wb") as f:
+                        f.write(raw)
+
+                    tex = CoreImage(tmp_path).texture
+                    if tex is None:
+                        try:
+                            os.remove(tmp_path)
+                        except Exception:
+                            pass
+                        fail_count += 1
+                        continue
+
+                    os.replace(tmp_path, final_path)
+                    ok_count += 1
+                except Exception:
+                    fail_count += 1
+        finally:
+            _prog(total, ok_count, fail_count, "")
+            _done(ok_count, fail_count)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 class EshopCover(ButtonBehavior, Widget):
     selected = BooleanProperty(False)
 
@@ -3891,6 +4081,18 @@ class EshopScreen(_GridScreen):
             b.bind(on_release=lambda btn, k=key: self._set_filter(k))
             self._head_extra.add_widget(b)
             self._tabs[key] = b
+        self._btn_dl = Button(
+            text="Descargar carátulas",
+            bold=True,
+            font_size=dp(12),
+            size_hint=(None, 1),
+            width=dp(165),
+            background_normal="",
+            background_color=NGRN,
+            color=WHITE,
+        )
+        self._btn_dl.bind(on_release=lambda *a: self._start_cover_download())
+        self._head_extra.add_widget(self._btn_dl)
         self._head_extra.add_widget(Widget())
         self._paint_tabs()
 
@@ -3939,6 +4141,52 @@ class EshopScreen(_GridScreen):
         if kind in ("lb", "rb"):
             i = keys.index(self._filter) + (1 if kind == "rb" else -1)
             self._set_filter(keys[i % len(keys)])
+
+    def _start_cover_download(self):
+        if getattr(self, "_downloading_covers", False):
+            return
+        self._downloading_covers = True
+        self._btn_dl.disabled = True
+        self._btn_dl.text = "Bajando..."
+        Clock.unschedule(self._restore_info)
+        self._info2.text = f"Buscando carátulas en internet (0/{len(ESHOP_ITEMS)})..."
+
+        def on_prog(done, total, ok, fail, current_name):
+            if self._active():
+                cur = f" · {current_name}" if current_name else ""
+                self._info2.text = f"Progreso: {done}/{total} · Guardadas: {ok} · Sin imagen: {fail}{cur}"
+
+        def on_done(ok, fail, total):
+            self._downloading_covers = False
+            self._btn_dl.disabled = False
+            self._btn_dl.text = "Descargar carátulas"
+            if self._active():
+                self._info2.text = f"Finalizado: {ok}/{total} carátulas listas ({fail} sin coincidencia)."
+                Clock.schedule_once(self._restore_info, 4.0)
+
+        download_eshop_covers_from_web(on_progress=on_prog, on_done=on_done)
+
+    def _start_cover_download(self):
+        if getattr(self, "_downloading_covers", False):
+            return
+        self._downloading_covers = True
+        self._btn_dl.disabled = True
+        self._btn_dl.text = "Bajando..."
+        Clock.unschedule(self._restore_info)
+        self._info2.text = f"Buscando carátulas en internet (0/{len(ESHOP_ITEMS)})..."
+
+        def on_prog(done, total, ok, fail, current_name):
+            cur = f" · {current_name}" if current_name else ""
+            self._info2.text = f"Progreso: {done}/{total} · Guardadas: {ok} · Sin imagen: {fail}{cur}"
+
+        def on_done(ok, fail, total):
+            self._downloading_covers = False
+            self._btn_dl.disabled = False
+            self._btn_dl.text = "Descargar carátulas"
+            self._info2.text = f"Finalizado: {ok}/{total} carátulas listas ({fail} sin coincidencia)."
+            Clock.schedule_once(self._restore_info, 4.0)
+
+        download_eshop_covers_from_web(on_progress=on_prog, on_done=on_done)
 
     def on_enter(self):
         super().on_enter()
@@ -4911,7 +5159,7 @@ class BootScreen(Screen):
                             opacity=0)
         self._logo.bind(pos=self._redraw_logo, size=self._redraw_logo)
 
-        self._txt = Label(text="NINTENDO SWITCH", font_size=dp(20), bold=True,
+        self._txt = Label(text="NXDECK", font_size=dp(20), bold=True,
                           color=WHITE, pos_hint={"center_x": 0.5, "center_y": 0.36},
                           opacity=0)
 
