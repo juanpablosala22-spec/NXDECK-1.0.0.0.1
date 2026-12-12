@@ -16,6 +16,7 @@ import urllib.request
 import urllib.error
 import threading
 import time
+import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
@@ -3497,6 +3498,39 @@ def _cover_file_exists(item, covers_dir=None):
     return any(os.path.exists(os.path.join(d, key + ext)) for ext in (".jpg", ".jpeg", ".png"))
 
 
+_COVER_ERRS = {}            # motivo -> cantidad (para mostrar por qué no bajan)
+_COVER_SSL_RELAX = False    # si el teléfono no tiene certificados, las carátulas (imágenes públicas) bajan sin verificar
+
+
+def _note_cover_err(e, where=""):
+    if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+        return   # "no existe esa página" es normal al buscar
+    key = f"{where}{type(e).__name__}: {str(e)[:80]}"
+    _COVER_ERRS[key] = _COVER_ERRS.get(key, 0) + 1
+
+
+def _cover_last_error():
+    if not _COVER_ERRS:
+        return ""
+    return max(_COVER_ERRS.items(), key=lambda kv: kv[1])[0]
+
+
+def _cover_urlopen(req, timeout, ctx):
+    """urlopen para carátulas. Solo aquí, si falla la verificación SSL, se reintenta sin verificar."""
+    global _COVER_SSL_RELAX
+    import ssl
+    if _COVER_SSL_RELAX:
+        return urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
+    try:
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    except Exception as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(e, ssl.SSLError) or isinstance(reason, ssl.SSLError):
+            _COVER_SSL_RELAX = True
+            return urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
+        raise
+
+
 def _clean_game_query(name, aggressive=False):
     """Limpia etiquetas de port/plataforma para mejorar la búsqueda."""
     s = re.sub(r"\([^)]*\)", "", str(name or ""))
@@ -3515,13 +3549,13 @@ def _http_get_json(url, ctx, timeout=5):
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+    with _cover_urlopen(req, timeout, ctx) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
 def _http_get_text(url, ctx, timeout=7):
     req = urllib.request.Request(url, headers={"User-Agent": _COVER_UA, "Accept-Language": "en"})
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+    with _cover_urlopen(req, timeout, ctx) as resp:
         return resp.read(1500000).decode("utf-8", errors="ignore")
 
 
@@ -3536,7 +3570,8 @@ def _wiki_summary_image(title_query, lang, ctx):
         data = _http_get_json(api_url, ctx, timeout=5)
         thumb = (data.get("thumbnail") or {}).get("source") or (data.get("originalimage") or {}).get("source")
         return thumb or None
-    except Exception:
+    except Exception as e:
+        _note_cover_err(e, "Wikipedia · ")
         return None
 
 
@@ -3579,7 +3614,8 @@ def _steam_cover_urls(query, ctx):
         data = _http_get_json(
             "https://store.steampowered.com/api/storesearch/?cc=us&l=en&term=" + urllib.parse.quote(query),
             ctx, timeout=6)
-    except Exception:
+    except Exception as e:
+        _note_cover_err(e, "Steam · ")
         return []
     want = _norm_text(query)
     if not want:
@@ -3616,7 +3652,8 @@ def _play_icon_url(play_url, ctx):
         if "googleusercontent.com" in u:
             u = re.sub(r"=[^=/]*$", "=s512", u)   # sin -rw para que venga PNG/JPG y no WebP
         return u
-    except Exception:
+    except Exception as e:
+        _note_cover_err(e, "Google Play · ")
         return None
 
 
@@ -3674,7 +3711,7 @@ def _download_cover(item, covers_dir, ctx):
     for img_url in _cover_candidates(item, ctx):
         try:
             req = urllib.request.Request(img_url, headers={"User-Agent": _COVER_UA})
-            with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            with _cover_urlopen(req, 8, ctx) as resp:
                 raw = resp.read(8000000)
             ext = _sniff_image_ext(raw)
             if not ext or len(raw) < 1500:
@@ -3685,7 +3722,8 @@ def _download_cover(item, covers_dir, ctx):
                 f.write(raw)
             os.replace(tmp_path, final_path)
             return "ok"
-        except Exception:
+        except Exception as e:
+            _note_cover_err(e, "Imagen · ")
             continue
     return "fail"
 
@@ -3703,6 +3741,7 @@ def download_eshop_covers_from_web(on_progress=None, on_done=None, on_cover=None
     state = {"done": 0, "ok": 0, "fail": 0}
     lock = threading.Lock()
     ctx = _ssl_context()
+    _COVER_ERRS.clear()
 
     def _prog(done, ok, fail, current_name):
         if on_progress:
@@ -3712,6 +3751,13 @@ def download_eshop_covers_from_web(on_progress=None, on_done=None, on_cover=None
             )
 
     def _done(ok, fail):
+        try:
+            with open(os.path.join(app.user_data_dir, "covers.log"), "w", encoding="utf-8") as lf:
+                lf.write(f"listas={ok} sin_imagen={fail} ssl_sin_verificar={_COVER_SSL_RELAX}\n")
+                for k, v in sorted(_COVER_ERRS.items(), key=lambda kv: -kv[1]):
+                    lf.write(f"{v}x {k}\n")
+        except Exception:
+            pass
         _invalidate_cover_cache()
         try:
             sm = app.root
@@ -4365,8 +4411,13 @@ class EshopScreen(_GridScreen):
             self._btn_dl.disabled = False
             self._btn_dl.text = "Bajar carátulas"
             if self._active():
-                self._info2.text = f"Carátulas: {ok}/{total} listas ({fail} sin coincidencia)."
-                Clock.schedule_once(self._restore_info, 4.0)
+                err = _cover_last_error()
+                if fail and err:
+                    self._info2.text = f"Carátulas: {ok}/{total} listas. Error más común: {err}"
+                    Clock.schedule_once(self._restore_info, 12.0)
+                else:
+                    self._info2.text = f"Carátulas: {ok}/{total} listas ({fail} sin coincidencia)."
+                    Clock.schedule_once(self._restore_info, 4.0)
 
         download_eshop_covers_from_web(on_progress=on_prog, on_done=on_done, on_cover=self._cover_arrived)
 
